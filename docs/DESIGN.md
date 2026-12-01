@@ -151,6 +151,7 @@ A MIDI keyboard plugged into the computer showing the interface plays the output
     - `/motors/n/pingPong/span`: 0.1–3600°. Written on the way out, it retargets that leg; past the new end, the motor comes back to it, stops briefly, then heads home.
     - `mechanics/travelMin` and `travelMax`: Admin, ±3600° by default, clamping every target, end and move.
     - A lost master's target or ping-pong brakes to a hold.
+    - Lanes on one motor take over from each other: a target or ping-pong ends a running speed, and a non-zero `speed` takes over a target move or ping-pong from the speed the motor is at, without stopping first (ballet-motophonique 82715b4, TesserMotion e4bdab8). A speed against the motor's direction brakes and turns. A speed of 0, including a mapping's rest "0", brakes and holds.
   Host-tested here against a stand-in with the same paths (`ensemble_controller_mappings_drive_a_motor`). For example: `{cc: 20, slot: 1, path: "/motors/1/target", min: -45, max: 45}`, `{cc: 21, slot: 1, path: "/motors/1/pingPong/on", threshold: 64, rest: "false"}`, `{cc: 22, slot: 1, path: "/motors/1/pingPong/span", min: 10, max: 180}`.
   - **Notes play the LEDs, CC drives the motors** (Leo, 2026-12-01): no note mappings. The recorder plays motors only through CC mappings onto state nodes (ballet-motophonique's `pingPong/on`, `pingPong/span`, `target`), and state converges even when streamed sets merge. Notes play this controller's outputs and ensemble outputs through the key map, nothing else.
 - **Channels** are ignored (omni). Other messages are dropped.
