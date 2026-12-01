@@ -43,6 +43,11 @@ if (outputs.slice(50, 59).some((o) => o)) {
   process.exit(2);
 }
 for (const name of ['E2E', 'E2E renamed']) await api(`/recorder/recordings/${encodeURIComponent(name)}/delete`, null);
+// A mapping for the lanes' terms, onto a node that doesn't exist (its lane
+// gets no points at replay: nothing is written); the mappings come back at
+// the end.
+const mappings = await api('/midi/cc/mappings');
+await api('/midi/cc/mappings', [...mappings.filter((m) => m.cc !== 118), { cc: 118, slot: 0, path: '/e2e/none', min: -10, max: 10, centred: true }]);
 await api('/recorder/new', 'E2E');
 await api('/recorder/length', 1500); // its end on screen
 
@@ -50,7 +55,7 @@ const browser = await chromium.launch({ headless: !headed });
 const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
 page.on('pageerror', (e) => check(false, 'no page error', e.message));
 page.on('dialog', (d) =>
-  d.accept(d.type() !== 'prompt' ? undefined : d.message().startsWith('Controller number') ? '74' : 'E2E renamed'),
+  d.accept(d.type() !== 'prompt' ? undefined : d.message().startsWith('Controller number') ? '119' : 'E2E renamed'),
 );
 await page.addInitScript(() => {
   localStorage.setItem('x-recorder:zoom', '0.15'); // 150 px a second: the end in a narrow card
@@ -160,50 +165,112 @@ await page.keyboard.press('Delete');
 got = await until(async () => (await notes()).length === 2);
 check(got, 'a rectangle selects (the note at 610)', JSON.stringify(await notes()));
 
-// The bend lane: a double click adds a point above the centre.
-const lane = Number(await rec.locator('svg.main .lane').getAttribute('y'));
-await page.mouse.dblclick(b.x + 300 * Z + 1, b.y + lane + 10);
+// Lanes, each where its name is in the left column (its × sits 10 px
+// below the lane's top).
+// A lane on screen (below the mappings' lanes it may be off it), and where
+// its top and the roll's left are on the page.
+const laneAt = async (key) => {
+  const x = rec.locator(`svg.keys text[data-hide="${key}"]`);
+  await x.evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  const r = await box();
+  return { x: r.x, y: r.y + Number(await x.getAttribute('y')) - 10 };
+};
+const pointIds = async (c) => (await rec.evaluate((e, c) => e.value.ccs.filter((p) => p.c === c && p.id > 0).length, c));
+
+// The bend's lane, added: a double click adds a point above the centre.
+await rec.locator('select.lanes').selectOption('bend');
+let lane = await laneAt('bend');
+await page.mouse.dblclick(lane.x + 300 * Z + 1, lane.y + 10);
 got = await until(async () => {
   const bs = await api('/recorder/bends');
   return bs.length === 1 && bs[0];
 });
 check(got && got.t === 250 && got.v > 4000, 'the bend lane adds a point', JSON.stringify(got));
 
-// The lane shows a controller: "Other controller…" asks its number; a double
-// click adds a point, a drag moves it down to 0; the bend comes back.
+// Another controller's lane under it: "Other controller…" asks its number;
+// a double click adds a point, a drag moves it down to 0; both lanes stay.
 await rec.locator('select.lanes').selectOption('other');
-got = await until(async () => (await rec.locator('svg.keys').textContent()).includes('CC 74'));
-check(got && (await rec.locator('svg.main circle.point').count()) === 0, 'the lane shows controller 74, without the bend');
-await page.mouse.dblclick(b.x + 500 * Z + 1, b.y + lane + 10);
+got = await until(async () => (await rec.locator('svg.keys').textContent()).includes('CC 119'));
+check(got, 'Add lane shows controller 119 under the bend');
+lane = await laneAt('119');
+await page.mouse.dblclick(lane.x + 500 * Z + 1, lane.y + 10);
 got = await until(async () => {
-  const cs = await api('/recorder/ccs');
+  const cs = (await api('/recorder/ccs')).filter((p) => p.c === 119);
   return cs.length === 1 && cs[0];
 });
-check(got && got.c === 74 && got.t === 500 && got.v > 100, 'a controller lane adds a point', JSON.stringify(got));
-await until(async () => (await rec.evaluate((e) => e.value.ccs[0]?.id)) > 0);
+check(got && got.t === 500 && got.v > 100, 'a controller lane adds a point', JSON.stringify(got));
+await until(async () => (await pointIds(119)) === 1);
 {
-  const point = rec.locator('svg.main circle.point').first();
+  const point = rec.locator('svg.main circle.point').nth(1); // the bend's, then 119's
   const cx = Number(await point.getAttribute('cx'));
   const cy = Number(await point.getAttribute('cy'));
-  await page.mouse.move(b.x + cx, b.y + cy);
+  lane = await laneAt('119');
+  const r = await box();
+  await page.mouse.move(r.x + cx, r.y + cy);
   await page.mouse.down();
-  await page.mouse.move(b.x + cx + 60 * Z, b.y + lane + 40, { steps: 4 });
-  await page.mouse.move(b.x + cx + 125 * Z, b.y + lane + 63, { steps: 4 });
+  await page.mouse.move(r.x + cx + 60 * Z, lane.y + 40, { steps: 4 });
+  await page.mouse.move(r.x + cx + 125 * Z, lane.y + 63, { steps: 4 });
   await page.mouse.up();
 }
 got = await until(async () => {
-  const cs = await api('/recorder/ccs');
+  const cs = (await api('/recorder/ccs')).filter((p) => p.c === 119);
   return cs.length === 1 && cs[0].t === 625 && cs[0].v === 0 && cs[0];
 });
 check(got, 'dragging moves it on the grid, down to 0', JSON.stringify(await api('/recorder/ccs')));
-await rec.locator('select.lanes').selectOption('bend');
-got = await until(async () => (await rec.locator('svg.main circle.point').count()) === 1);
-check(got && (await rec.locator('svg.keys').textContent()).includes('Bend'), 'the pitch bend comes back');
+check((await rec.locator('svg.main circle.point').count()) === 2, 'the bend and the controller both show');
+
+// Value: the selected point, unmapped, in 0–127.
+await until(async () => (await rec.evaluate((e) => e.value.ccs.find((p) => p.c === 119)?.t)) === 625);
+await rec.locator('.val').fill('30');
+await rec.locator('.val').press('Enter');
+got = await until(async () => (await api('/recorder/ccs')).find((p) => p.c === 119 && p.v === 30));
+check(!!got, 'Value sets the selected point', JSON.stringify(await api('/recorder/ccs')));
+
+// A mapped controller's lane is in its mapping's terms: a point set to 5
+// writes 5 (-10 to 10, centred: 95 or 96 of 127).
+got = await until(async () => (await rec.locator('svg.keys').textContent()).includes('-10 – 10, centred'));
+check(got, "a mapped lane names its range", await rec.locator('svg.keys').textContent());
+lane = await laneAt('118');
+await page.mouse.dblclick(lane.x + 750 * Z + 1, lane.y + 32);
+await until(async () => (await pointIds(118)) === 1);
+await sleep(450); // not a third click of the double click
+{
+  const id = await rec.evaluate((e) => e.value.ccs.find((p) => p.c === 118).id);
+  const point = rec.locator(`svg.main circle.point[data-id="${id}"]`);
+  await point.click();
+}
+await rec.locator('.val').fill('5');
+await rec.locator('.val').press('Enter');
+got = await until(async () => (await api('/recorder/ccs')).find((p) => p.c === 118 && (p.v === 95 || p.v === 96)));
+check(!!got, 'Value takes the mapping\'s terms', JSON.stringify(await api('/recorder/ccs')));
+await until(async () => [95, 96].includes(await rec.evaluate((e) => e.value.ccs.find((p) => p.c === 118)?.v)));
+check(/^5(\.\d+)?$/.test(await rec.locator('.val').inputValue()), 'and shows it so', await rec.locator('.val').inputValue());
+await rec.locator('.roll').focus();
+await page.keyboard.press('Delete');
+await until(async () => !(await api('/recorder/ccs')).some((p) => p.c === 118));
+
+// Simplify: points that change nothing go, a knob's small steps thin.
+await api('/recorder/edit', { addCcs: [{ t: 800, c: 119, v: 30 }, { t: 900, c: 119, v: 31 }, { t: 1000, c: 119, v: 50 }] });
+await until(async () => (await pointIds(119)) === 4);
+await page.keyboard.press('Escape');
+await rec.locator('.simplify').click();
+got = await until(async () => (await api('/recorder/ccs')).filter((p) => p.c === 119).map((p) => `${p.t}:${p.v}`).join() === '625:30,1000:50');
+check(got, 'Simplify drops what changes nothing', JSON.stringify(await api('/recorder/ccs')));
+
+// × hides a lane; Add lane brings it back.
+await rec.locator('svg.keys text[data-hide="119"]').click();
+got = await until(async () => !(await rec.locator('svg.keys').textContent()).includes('CC 119'));
+check(got, '× hides a lane');
+await rec.locator('select.lanes').selectOption('119');
+got = await until(async () => (await rec.locator('svg.keys').textContent()).includes('CC 119'));
+check(got, 'Add lane shows it again');
 
 // The end's handle sets the length.
-await page.mouse.move(b.x + 1500 * Z, b.y + 10);
+await main.evaluate((e) => e.scrollIntoView({ block: 'start' }));
+const top = await box();
+await page.mouse.move(top.x + 1500 * Z, top.y + 10);
 await page.mouse.down();
-await page.mouse.move(b.x + 2000 * Z, b.y + 10, { steps: 8 });
+await page.mouse.move(top.x + 2000 * Z, top.y + 10, { steps: 8 });
 await page.mouse.up();
 got = await until(async () => (await api('/recorder/length')) === 2000);
 check(got, 'the handle sets the length', String(await api('/recorder/length')));
@@ -263,6 +330,7 @@ await rec.locator('.delete').click();
 got = await until(async () => (await api('/recorder/recordings')).every((r) => !r.name.startsWith('E2E')));
 check(got, 'Delete deletes it');
 
+await api('/midi/cc/mappings', mappings);
 await browser.close();
 console.log(failures ? `${failures} FAILED` : 'all passed');
 process.exit(failures ? 1 : 0);

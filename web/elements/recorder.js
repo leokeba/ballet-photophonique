@@ -7,18 +7,31 @@
 //   between the controller's announcements;
 // - a piano roll: notes coloured by their key's output (/midi/keys/outputs),
 //   a beat and bar grid at the recording's tempo, its length as a handle, a
-//   playhead, and a lane under the notes: the pitch bend, or a controller's
-//   points (control change), chosen in Lane and labelled with what the
-//   controller's mappings write (/midi/cc/mappings).
+//   playhead, and lanes under the notes: the pitch bend and each controller
+//   (control change) the recording uses or a mapping writes, stacked and
+//   grouped by what they write (an ensemble slot's controller and the
+//   object, a motor: "/motors/1"), each in its mapping's terms
+//   (/midi/cc/mappings): the value written rather than 0–127, a gate's
+//   threshold and on spans, a centred mapping's middle. A lane can be hidden
+//   (×) and another added (Add lane), remembered in this browser;
+// - for a mapping onto a motor's target (a path ending in /target), the
+//   travel each change takes at the motor's moveSpeed and acceleration, read
+//   from the master's mirror of its controller (/peers/<name>), red where
+//   the next change comes first; and at the end, where a loop jumps back to
+//   a lane's first value.
 //
 // Editing: click a note (shift-click adds to the selection), drag on empty
 // space to select a rectangle, Ctrl or Cmd+A selects all; drag notes to move
 // them (on the grid unless Alt is held), drag a note's right edge to resize;
 // double-click empty space for a note, a note to delete it; Delete removes
-// the selection, the arrows move it (Shift: an octave). The lane: drag its
-// points, double-click to add or delete one. Ctrl or Cmd+Z undoes. Each
-// gesture is one /recorder/edit (split under the request limit), shown at
-// once and reconciled with what the controller announces.
+// the selection, the arrows move it (Shift: an octave). Lanes: drag their
+// points, double-click to add or delete one; Value sets the selected points
+// in the lane's terms; Simplify drops the points that change nothing, and
+// thins a recorded knob's (the selected points, or every lane's). Ctrl or
+// Cmd+Z undoes. Each gesture is one /recorder/edit (split under the request
+// limit), shown at once and reconciled with what the controller announces.
+// Stop all stops replay, turns everything off (/midi/off: rest values too)
+// and stops the motors of the slots the mappings write (/motors/stop).
 
 const COLORS = ['#e4572e', '#f3a712', '#29bf12', '#00a5cf', '#9b5de5', '#ef476f', '#118ab2', '#8d6e63'];
 const NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
@@ -35,16 +48,55 @@ const GRIDS = [
 ];
 const RULER = 20;
 const ROW = 9;
-const LANE = 64;
+const LANE = 64; // a value's lane
+const GATE = 30; // an on and off lane
 const GAP = 6;
-const KEYS = 40; // the pitch column's width
+const KEYS = 112; // the left column: pitches, then the lanes' names
 const MAX_BODY = 3500; // under TesserAPI's 4 KB request limit
 const STORE_GRID = 'x-recorder:grid';
 const STORE_ZOOM = 'x-recorder:zoom';
-const BEND = 'bend'; // the lane showing the pitch bend; a number shows that controller
+const STORE_HIDDEN = 'x-recorder:hidden';
+const STORE_ADDED = 'x-recorder:added';
+const BEND = 'bend'; // the pitch bend's lane; a number is that controller's
+const THIN = 3; // Simplify: how far (in 0–127 steps) a thinned knob may stray
+const REST_MS = 250; // Simplify: a pause this long, the knob at rest
 
 const noteName = (n) => `${NAMES[n % 12]}${Math.floor(n / 12) - 1}`;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+// What a mapping writes for a controller's value: Controllers::mapped().
+const mappedOf = (m, v) => {
+  if (m.threshold) return v >= m.threshold;
+  const curve = m.curve > 0 ? m.curve : 1;
+  let x;
+  if (m.centred) {
+    const d = v - 64;
+    const band = m.deadband || 0;
+    const reach = (d > 0 ? 63 : 64) - band;
+    let s = Math.abs(d) > band && reach > 0 ? (Math.abs(d) - band) / reach : 0;
+    s **= curve;
+    x = (1 + (d < 0 ? -s : s)) / 2;
+  } else {
+    x = (v / 127) ** curve;
+  }
+  return m.min + x * (m.max - m.min);
+};
+const num = (x) => String(+x.toFixed(Math.abs(x) >= 100 ? 0 : Math.abs(x) >= 10 ? 1 : 2));
+// A path's object and the rest: "/motors/1/pingPong/on" is "/motors/1" and
+// "pingPong/on", lanes of one motor grouped.
+const splitPath = (p) => {
+  const s = p.split('/').filter(Boolean);
+  return s.length > 2 ? ['/' + s.slice(0, 2).join('/'), s.slice(2).join('/')] : ['', s.join('/')];
+};
+// The seconds a move of `deg` takes at `rpm` (at most), `acc` rpm/s (0: at once).
+const travel = (deg, rpm, acc) => {
+  const v = rpm * 6;
+  const a = acc * 6;
+  if (!(v > 0)) return 0;
+  if (!(a > 0)) return deg / v;
+  return deg >= (v * v) / a ? deg / v + v / a : 2 * Math.sqrt(deg / a);
+};
+const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const time = (ms) => {
   ms = Math.max(0, Math.round(ms));
   const m = Math.floor(ms / 60000);
@@ -67,6 +119,16 @@ const local = (key) => ({
 });
 const gridChoice = local(STORE_GRID);
 const zoomChoice = local(STORE_ZOOM);
+const hiddenChoice = local(STORE_HIDDEN);
+const addedChoice = local(STORE_ADDED);
+const keySet = (store) => {
+  try {
+    const a = JSON.parse(store.get() ?? '[]');
+    return new Set(Array.isArray(a) ? a.map(String) : []);
+  } catch {
+    return new Set();
+  }
+};
 
 class Recorder extends HTMLElement {
   #value = { notes: [], bends: [], ccs: [], recordings: [] };
@@ -82,7 +144,10 @@ class Recorder extends HTMLElement {
   #velocity = 100;
   #outputs = []; // each note's output, from /midi/keys/outputs
   #mappings = []; // /midi/cc/mappings, to name the controllers
-  #lane = BEND; // what the lane shows: BEND, or a controller number
+  #nodes = []; // /midi/keys/nodes: each slot's controller, its name under /peers
+  #hidden = keySet(hiddenChoice); // lanes hidden ("bend", "74")
+  #added = keySet(addedChoice); // lanes shown though unused and unmapped
+  #lanes = []; // as laid out by #layout(): {key, c, kind, m, group, name, top, h}
   #range = [48, 84]; // pitches shown, low and high
   #base = { pos: 0, at: 0 }; // the announced position, and when it came
   #raf = 0;
@@ -127,6 +192,18 @@ class Recorder extends HTMLElement {
         .note.sel { stroke: var(--text, #1a1d23); stroke-width: 1.6; }
         .lane { fill: var(--surface-2, #eceef2); }
         .centre { stroke: var(--border, #d9dde3); stroke-dasharray: 3 3; }
+        .thr { stroke: var(--warn, #b7791f); stroke-dasharray: 2 3; opacity: .8; }
+        .on { fill: var(--accent, #2f5bd3); fill-opacity: .18; pointer-events: none; }
+        .travel { fill: var(--ok, #1f9d55); fill-opacity: .55; }
+        .travel.late { fill: var(--danger, #c62f2f); }
+        .wrapmark { font: 11px system-ui, sans-serif; fill: var(--warn, #b7791f); }
+        .wrapmark.loop { fill: var(--danger, #c62f2f); }
+        .keys .grp { font-weight: 600; fill: var(--text, #1a1d23); }
+        .keys .axis { font-size: 7px; }
+        .keys .x { cursor: pointer; font-size: 10px; }
+        .keys .x:hover { fill: var(--danger, #c62f2f); }
+        .keys .sep { stroke: var(--border, #d9dde3); }
+        .val { width: 6em; }
         .bendline { fill: none; stroke: var(--accent, #2f5bd3); stroke-width: 1.4; }
         .point { fill: var(--accent, #2f5bd3); stroke: var(--surface, #fff); stroke-width: 1; cursor: grab; }
         .point.sel { stroke: var(--text, #1a1d23); stroke-width: 2; }
@@ -148,6 +225,7 @@ class Recorder extends HTMLElement {
         <button class="stop">■ Stop</button>
         <button class="loop" aria-pressed="false" title="Replay starts over at the end">Loop</button>
         <button class="overdub" aria-pressed="false" title="Record onto this recording instead of a new take">Overdub</button>
+        <button class="all" title="Stop replay, turn every output off, write the mappings' rest values, and stop the motors the mappings drive">Stop all</button>
         <span class="pos"></span>
       </div>
       <div class="bar">
@@ -156,7 +234,9 @@ class Recorder extends HTMLElement {
         <label>Grid <select class="grid"></select></label>
         <button class="quantize" title="The selection's starts (or every note's) to the grid">Quantize</button>
         <label>Velocity <input class="vel" type="number" min="1" max="127" step="1"></label>
-        <label>Lane <select class="lanes" title="What the lane under the notes shows"></select></label>
+        <select class="lanes" title="Show another lane under the notes"></select>
+        <label title="The selected points' value, as their mapping writes it">Value <input class="val" type="text" placeholder="–"></label>
+        <button class="simplify" title="Drop the points that change nothing, and thin a recorded knob's: the selected points, or every lane's">Simplify</button>
         <span class="sep"></span>
         <button class="zout" title="Zoom out (Ctrl or Cmd and the wheel)">−</button>
         <button class="zin" title="Zoom in">+</button>
@@ -166,7 +246,7 @@ class Recorder extends HTMLElement {
         <svg class="keys" width="${KEYS}"></svg>
         <div class="scroll"><svg class="main"></svg></div>
       </div>
-      <div class="hint">Double-click for a note, drag to move, its right edge to resize; Delete removes, arrows move, Shift-click or drag to select. The lane under the notes is the pitch bend or a controller (Lane).</div>`;
+      <div class="hint">Double-click for a note or a point, drag to move, a note's right edge to resize; Delete removes, arrows move, Shift-click or drag to select. Under the notes, a lane for the bend and for each controller, in its mapping's terms: × hides one, Add lane shows another.</div>`;
     const $ = (s) => this.shadowRoot.querySelector(s);
     this.$ = $;
     const grid = $('.grid');
@@ -195,7 +275,14 @@ class Recorder extends HTMLElement {
     });
     $('.quantize').addEventListener('click', () => this.#quantize());
     $('.vel').addEventListener('change', (e) => this.#setVelocity(+e.target.value));
-    $('.lanes').addEventListener('change', (e) => this.#chooseLane(e.target.value));
+    $('.lanes').addEventListener('change', (e) => this.#addLane(e.target.value));
+    $('.val').addEventListener('change', (e) => this.#setValue(e.target.value));
+    $('.simplify').addEventListener('click', () => this.#simplify());
+    $('.all').addEventListener('click', () => this.#stopAll());
+    $('.keys').addEventListener('click', (e) => {
+      const key = e.target?.dataset?.hide;
+      if (key !== undefined) this.#hideLane(key);
+    });
     $('.zin').addEventListener('click', () => this.#zoomBy(1.5));
     $('.zout').addEventListener('click', () => this.#zoomBy(1 / 1.5));
     $('.undo').addEventListener('click', () => this.#undoLast());
@@ -273,6 +360,7 @@ class Recorder extends HTMLElement {
     try {
       const o = this.tesser?.get('/midi/keys/outputs');
       const m = this.tesser?.get('/midi/cc/mappings');
+      const s = this.tesser?.get('/midi/keys/nodes');
       let changed = false;
       if (Array.isArray(o)) {
         this.#outputs = o;
@@ -282,26 +370,220 @@ class Recorder extends HTMLElement {
         this.#mappings = m;
         changed = true;
       }
+      if (Array.isArray(s)) {
+        this.#nodes = s;
+        changed = true;
+      }
       if (changed) this.#paint();
     } catch {}
   }
 
-  // The lane: the bend, or a controller; "other" asks for its number.
-  #chooseLane(value) {
+  // Lanes.
+
+  // A value of the controller a slot names (0: this one), as the master's
+  // mirror of it has it (TesserAPI's remote nodes, mounted by TesserKIT's
+  // Peers under /peers); undefined while unknown.
+  #read(slot, path) {
+    try {
+      if (!slot) return this.tesser?.get(path);
+      const name = this.#nodes[slot - 1];
+      return name ? this.tesser?.get(`/peers/${name}${path}`) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #slotName(slot) {
+    return slot ? this.#nodes[slot - 1] || `slot ${slot}` : 'this controller';
+  }
+
+  // The lanes shown, top to bottom: the bend, then the controllers grouped
+  // by what they write, then the unmapped; each with its place.
+  #layout() {
+    const v = this.#value;
+    const keys = new Set([...this.#added]);
+    if (v.bends.length) keys.add(BEND);
+    for (const p of v.ccs) keys.add(String(p.c));
+    for (const m of this.#mappings) if (m.path) keys.add(String(m.cc));
+    const lanes = [];
+    for (const key of keys) {
+      if (this.#hidden.has(key)) continue;
+      if (key === BEND) {
+        lanes.push({ key, kind: 'bend', group: '', order: '', name: 'Pitch bend', h: LANE });
+        continue;
+      }
+      const c = Number(key);
+      if (!Number.isInteger(c) || c < 0 || c > 119) continue;
+      const ms = this.#mappings.filter((x) => x.cc === c && x.path);
+      const m = ms[0] ?? null;
+      let kind = 'raw';
+      let group = '';
+      let name = `CC ${c}`;
+      if (m) {
+        const [obj, rest] = splitPath(m.path);
+        group = `${this.#slotName(m.slot)}${obj ? ` ${obj.slice(1)}` : ''}`;
+        name = `${rest || m.path} · CC ${c}${ms.length > 1 ? ` +${ms.length - 1}` : ''}`;
+        kind = m.threshold || typeof this.#read(m.slot, m.path) === 'boolean' ? 'gate' : 'value';
+      }
+      const order = m ? `1 ${String(m.slot).padStart(2, '0')} ${splitPath(m.path)[0]} ${String(c).padStart(3, '0')}` : `2 ${String(c).padStart(3, '0')}`;
+      lanes.push({ key, c, kind, m, ms, group, order, name, h: kind === 'gate' ? GATE : LANE });
+    }
+    lanes.sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : 0));
+    let top = RULER + this.#notesH + GAP;
+    let group = null;
+    for (const l of lanes) {
+      if (group !== null && l.group !== group) top += GAP;
+      l.first = l.group !== group;
+      group = l.group;
+      l.top = top;
+      top += l.h;
+    }
+    this.#lanes = lanes;
+    return lanes;
+  }
+
+  #laneOf(key) {
+    return this.#lanes.find((l) => l.key === String(key));
+  }
+  #laneAtY(y) {
+    return this.#lanes.find((l) => y >= l.top && y < l.top + l.h);
+  }
+
+  // A gate's threshold: the mapping's, 64 for a boolean node.
+  #threshold(l) {
+    return l.m?.threshold || 64;
+  }
+  // A lane's value as it is written, and as text.
+  #written(l, v) {
+    if (l.kind === 'bend') return v / 8192;
+    if (l.kind === 'gate') return v >= this.#threshold(l);
+    if (l.kind === 'value') return mappedOf(l.m, v);
+    return v;
+  }
+  #text(l, v) {
+    const w = this.#written(l, v);
+    return typeof w === 'boolean' ? (w ? 'on' : 'off') : num(w);
+  }
+  // The raw value (0–127, the bend's -8192–8191) nearest to `x` written.
+  #rawOf(l, x) {
+    if (l.kind === 'bend') return clamp(Math.round(x * 8192), -8192, 8191);
+    if (l.kind === 'gate') return x ? 127 : 0;
+    if (l.kind === 'raw') return clamp(Math.round(x), 0, 127);
+    let best = 0;
+    for (let v = 1; v <= 127; v++) if (Math.abs(mappedOf(l.m, v) - x) < Math.abs(mappedOf(l.m, best) - x)) best = v;
+    return best;
+  }
+
+  #addLane(value) {
+    const select = this.$('.lanes');
+    select.value = '';
+    let key = value;
     if (value === 'other') {
       const c = Number(prompt('Controller number (0–119)', '1'));
-      if (Number.isInteger(c) && c >= 0 && c <= 119) this.#lane = c;
-    } else {
-      this.#lane = value === BEND ? BEND : Number(value);
+      if (!Number.isInteger(c) || c < 0 || c > 119) return;
+      key = String(c);
     }
-    this.#selected.clear();
+    if (!key) return;
+    this.#hidden.delete(key);
+    this.#added.add(key);
+    hiddenChoice.set(JSON.stringify([...this.#hidden]));
+    addedChoice.set(JSON.stringify([...this.#added]));
     this.#paint();
   }
 
-  #laneName(c) {
-    const m = this.#mappings.filter((x) => x.cc === c && x.path);
-    const to = m.map((x) => (x.slot ? `${x.slot}·${x.path}` : x.path)).join(', ');
-    return to ? `CC ${c} · ${to}` : `CC ${c}`;
+  #hideLane(key) {
+    this.#hidden.add(key);
+    this.#added.delete(key);
+    hiddenChoice.set(JSON.stringify([...this.#hidden]));
+    addedChoice.set(JSON.stringify([...this.#added]));
+    const gone = new Set(this.#rawPoints(this.#laneOf(key) ?? { key }).map((p) => p.id));
+    for (const id of gone) this.#selected.delete(id);
+    this.#paint();
+  }
+
+  // The selected points, if they are all in one lane: [lane, points].
+  #selectedPoints() {
+    const ids = this.#selected;
+    if (!ids.size) return null;
+    for (const l of this.#lanes) {
+      const pts = this.#rawPoints(l).filter((p) => ids.has(p.id));
+      if (pts.length) return pts.length === ids.size ? [l, pts] : null;
+    }
+    return null;
+  }
+
+  #setValue(text) {
+    const sel = this.#selectedPoints();
+    if (!sel) return;
+    const [l, pts] = sel;
+    const s = String(text).trim().toLowerCase();
+    let x;
+    if (l.kind === 'gate') {
+      if (['on', 'true', '1', 'yes'].includes(s)) x = true;
+      else if (['off', 'false', '0', 'no'].includes(s)) x = false;
+    } else if (s !== '' && Number.isFinite(Number(s))) {
+      x = Number(s);
+    }
+    if (x === undefined) return this.#paint();
+    const v = this.#rawOf(l, x);
+    const set = pts.filter((p) => p.v !== v).map((p) => ({ id: p.id, v }));
+    if (set.length) this.#edit({ set });
+    else this.#paint();
+  }
+
+  // Points that change nothing (a gate's that leave it as it was), and a
+  // recorded knob's run thinned to a staircase within THIN steps: of the
+  // selected points, or of every lane.
+  #simplify() {
+    const ids = this.#selected;
+    const remove = [];
+    for (const l of this.#lanes) {
+      const all = this.#rawPoints(l);
+      const pts = ids.size ? all.filter((p) => ids.has(p.id)) : all;
+      if (pts.length < 2) continue;
+      const level = (v) => (l.kind === 'gate' ? this.#written(l, v) : v);
+      // Unchanged values: each against the point before it in the lane.
+      const keep = [];
+      for (const p of pts) {
+        const i = all.indexOf(p);
+        if (i > 0 && level(all[i - 1].v) === level(p.v)) remove.push(p.id);
+        else keep.push(p);
+      }
+      if (l.kind === 'gate' || keep.length < 3) continue;
+      // Replay holds each value until the next point, so a thinned run is
+      // a staircase: a point kept once it strays more than THIN steps from
+      // the last one kept, and where the knob comes to rest (the last point,
+      // or one followed by a pause).
+      const tol = l.kind === 'bend' ? THIN * 64 : THIN;
+      const kept = new Set([keep[0]]);
+      let last = keep[0];
+      for (let i = 1; i < keep.length; i++) {
+        const p = keep[i];
+        const next = keep[i + 1];
+        if (Math.abs(p.v - last.v) > tol || !next || next.t - p.t > REST_MS) {
+          kept.add(p);
+          last = p;
+        }
+      }
+      for (const p of keep) if (!kept.has(p)) remove.push(p.id);
+    }
+    if (!remove.length) return this.tesser?.toast?.('Nothing to simplify', 'info');
+    for (const id of remove) this.#selected.delete(id);
+    this.#edit({ remove });
+    this.tesser?.toast?.(`${remove.length} point${remove.length > 1 ? 's' : ''} removed (Undo brings them back)`, 'info');
+  }
+
+  // Stops replay, then everything: the outputs and the rest values
+  // (/midi/off), and the motors of the slots the mappings write.
+  async #stopAll() {
+    await this.#call('stop').catch(() => {});
+    await this.#call('/midi/off').catch(() => {});
+    await this.#call('/outputs/off').catch(() => {});
+    const slots = new Set(this.#mappings.filter((m) => m.slot && m.path?.startsWith('/motors/')).map((m) => m.slot));
+    for (const slot of slots) {
+      const name = this.#nodes[slot - 1];
+      if (name) await this.#call(`/peers/${name}/motors/stop`).catch(() => {});
+    }
   }
 
   #create() {
@@ -432,11 +714,9 @@ class Recorder extends HTMLElement {
   get #notesH() {
     return (this.#range[1] - this.#range[0] + 1) * ROW;
   }
-  get #laneTop() {
-    return RULER + this.#notesH + GAP;
-  }
   get #height() {
-    return this.#laneTop + LANE;
+    const last = this.#lanes[this.#lanes.length - 1];
+    return last ? last.top + last.h : RULER + this.#notesH;
   }
   #y(n) {
     return RULER + (this.#range[1] - n) * ROW;
@@ -444,22 +724,18 @@ class Recorder extends HTMLElement {
   #pitchAt(y) {
     return clamp(this.#range[1] - Math.floor((y - RULER) / ROW), 0, 127);
   }
-  #bendY(v) {
-    return this.#laneTop + LANE / 2 - (v / 8192) * (LANE / 2 - 5);
+  // A lane's raw value at a height, and back: the bend (-8192–8191, the
+  // centre in the middle), or a controller (0–127).
+  #laneY(l, v) {
+    if (l.kind === 'bend') return l.top + l.h / 2 - (v / 8192) * (l.h / 2 - 5);
+    return l.top + l.h - 5 - (v / 127) * (l.h - 10);
   }
-  #bendAt(y) {
-    return clamp(Math.round(((this.#laneTop + LANE / 2 - y) / (LANE / 2 - 5)) * 8192), -8192, 8191);
+  #laneAt(l, y) {
+    if (l.kind === 'bend') return clamp(Math.round(((l.top + l.h / 2 - y) / (l.h / 2 - 5)) * 8192), -8192, 8191);
+    return clamp(Math.round(((l.top + l.h - 5 - y) / (l.h - 10)) * 127), 0, 127);
   }
-  // The lane's value at a height, and back: the bend, or a controller (0–127).
-  #laneY(v) {
-    return this.#lane === BEND ? this.#bendY(v) : this.#laneTop + LANE - 5 - (v / 127) * (LANE - 10);
-  }
-  #laneAt(y) {
-    if (this.#lane === BEND) return this.#bendAt(y);
-    return clamp(Math.round(((this.#laneTop + LANE - 5 - y) / (LANE - 10)) * 127), 0, 127);
-  }
-  get #laneRange() {
-    return this.#lane === BEND ? [-8192, 8191] : [0, 127];
+  #laneRange(l) {
+    return l.kind === 'bend' ? [-8192, 8191] : [0, 127];
   }
   #point(e) {
     const r = this.$('.main').getBoundingClientRect();
@@ -494,19 +770,16 @@ class Recorder extends HTMLElement {
     const p = this.#preview;
     return p ? this.#value.notes.map((n) => (p.has(n.id) ? { ...n, ...p.get(n.id) } : n)) : this.#value.notes;
   }
-  #bends() {
-    const p = this.#preview;
-    return p ? this.#value.bends.map((b) => (p.has(b.id) ? { ...b, ...p.get(b.id) } : b)) : this.#value.bends;
+  // A lane's points, and as drawn (with a drag's preview).
+  #rawPoints(l) {
+    if (l.key === BEND) return this.#value.bends;
+    const c = Number(l.key);
+    return this.#value.ccs.filter((x) => x.c === c);
   }
-  // The lane's points, as drawn.
-  #points() {
-    if (this.#lane === BEND) return this.#bends();
+  #points(l) {
     const p = this.#preview;
-    const mine = this.#value.ccs.filter((x) => x.c === this.#lane);
+    const mine = this.#rawPoints(l);
     return p ? mine.map((x) => (p.has(x.id) ? { ...x, ...p.get(x.id) } : x)) : mine;
-  }
-  #lanePoints() {
-    return this.#lane === BEND ? this.#value.bends : this.#value.ccs.filter((x) => x.c === this.#lane);
   }
   #selectedNotes() {
     return this.#value.notes.filter((n) => this.#selected.has(n.id));
@@ -518,9 +791,11 @@ class Recorder extends HTMLElement {
     const z = this.#zoom;
     const length = this.#value.length ?? 0;
     if (this.#value.recording && y < RULER && Math.abs(x - length * z) <= 8) return { end: true };
-    if (y >= this.#laneTop) {
-      const b = this.#points().findLast((p) => Math.hypot(p.t * z - x, this.#laneY(p.v) - y) <= 6);
-      return b ? { id: b.id, lane: true } : null;
+    if (y >= RULER + this.#notesH) {
+      const l = this.#laneAtY(y);
+      if (!l) return null;
+      const b = this.#points(l).findLast((p) => Math.hypot(p.t * z - x, this.#laneY(l, p.v) - y) <= 6);
+      return b ? { id: b.id, lane: l } : null;
     }
     const n = this.#notes().findLast((q) => {
       const nx = q.t * z;
@@ -566,9 +841,9 @@ class Recorder extends HTMLElement {
         return;
       }
       if (lane) {
-        const points = this.#lanePoints();
+        const points = this.#rawPoints(lane);
         const items = points.filter((b) => this.#selected.has(b.id));
-        this.#drag = { kind: 'lane', x, y, anchor: points.find((b) => b.id === id), items };
+        this.#drag = { kind: 'lane', lane, x, y, anchor: points.find((b) => b.id === id), items };
       } else {
         const items = this.#selectedNotes();
         this.#drag = { kind: target.edge ? 'resize' : 'move', x, y, anchor: this.#value.notes.find((n) => n.id === id), items };
@@ -609,8 +884,8 @@ class Recorder extends HTMLElement {
       const t = this.#snap(d.anchor.t + dms, free);
       const minT = Math.min(...d.items.map((b) => b.t));
       const dt = Math.max(t - d.anchor.t, -minT);
-      const dv = this.#laneAt(y) - this.#laneAt(d.y);
-      const [lo, hi] = this.#laneRange;
+      const dv = this.#laneAt(d.lane, y) - this.#laneAt(d.lane, d.y);
+      const [lo, hi] = this.#laneRange(d.lane);
       this.#preview = new Map(d.items.map((b) => [b.id, { t: b.t + dt, v: clamp(b.v + dv, lo, hi) }]));
     } else if (d.kind === 'marquee') {
       this.#marquee = { ...this.#marquee, x1: x, y1: y };
@@ -622,10 +897,12 @@ class Recorder extends HTMLElement {
         const ny = this.#y(n.n);
         if (nx < x1 && nx + Math.max(2, n.d * this.#zoom) > x0 && ny < y1 && ny + ROW > y0) sel.add(n.id);
       }
-      for (const b of this.#lanePoints()) {
-        const bx = b.t * this.#zoom;
-        const by = this.#laneY(b.v);
-        if (bx >= x0 && bx <= x1 && by >= y0 && by <= y1) sel.add(b.id);
+      for (const l of this.#lanes) {
+        for (const b of this.#rawPoints(l)) {
+          const bx = b.t * this.#zoom;
+          const by = this.#laneY(l, b.v);
+          if (bx >= x0 && bx <= x1 && by >= y0 && by <= y1) sel.add(b.id);
+        }
       }
       this.#selected = sel;
     }
@@ -677,9 +954,10 @@ class Recorder extends HTMLElement {
     }
     const s = this.#stepMs;
     const t = s && !e.altKey ? Math.floor(x / this.#zoom / s) * s : x / this.#zoom;
-    if (y >= this.#laneTop && y <= this.#height) {
-      const v = this.#laneAt(y);
-      this.#edit(this.#lane === BEND ? { addBends: [{ t: Math.round(t), v }] } : { addCcs: [{ t: Math.round(t), c: this.#lane, v }] });
+    const l = this.#laneAtY(y);
+    if (l) {
+      const v = this.#laneAt(l, y);
+      this.#edit(l.key === BEND ? { addBends: [{ t: Math.round(t), v }] } : { addCcs: [{ t: Math.round(t), c: Number(l.key), v }] });
     } else if (y >= RULER && y < RULER + this.#notesH) {
       const d = Math.round(s || this.#beatMs / 2);
       this.#edit({ add: [{ t: Math.round(t), d, n: this.#pitchAt(y), v: this.#velocity }] });
@@ -761,7 +1039,7 @@ class Recorder extends HTMLElement {
     clip.value = v.recording ?? '';
     const recording = v.state === 'recording' || v.state === 'armed';
     const has = !!v.recording;
-    for (const s of ['.clip', '.new', '.rec', '.stop', '.loop', '.overdub']) $(s).disabled = off;
+    for (const s of ['.clip', '.new', '.rec', '.stop', '.loop', '.overdub', '.all']) $(s).disabled = off;
     for (const s of ['.rename', '.delete', '.play']) $(s).disabled = off || !has || recording;
     for (const s of ['.bpm', '.beats', '.vel', '.quantize', '.undo']) $(s).disabled = off || !has || recording;
     $('.quantize').disabled ||= !this.#grid;
@@ -779,25 +1057,40 @@ class Recorder extends HTMLElement {
       const sel = this.#selectedNotes();
       $('.vel').value = String(sel.length && sel.every((n) => n.v === sel[0].v) ? sel[0].v : this.#velocity);
     }
-    // The lane's choices: the bend, the controllers this recording uses or
-    // that have mappings, the one shown, and any other.
-    const used = new Set([...v.ccs.map((p) => p.c), ...this.#mappings.filter((m) => m.path).map((m) => m.cc)]);
-    if (this.#lane !== BEND) used.add(this.#lane);
-    const lanes = [[BEND, 'Pitch bend'], ...[...used].sort((a, b) => a - b).map((c) => [String(c), this.#laneName(c)]), ['other', 'Other controller…']];
+    // Lanes to add: those hidden, the bend if not shown, any other controller.
+    const shown = new Set(this.#layout().map((l) => l.key));
+    const hidden = [...new Set([BEND, ...v.ccs.map((p) => String(p.c)), ...this.#mappings.filter((m) => m.path).map((m) => String(m.cc)), ...this.#hidden])]
+      .filter((k) => !shown.has(k))
+      .sort((a, b) => (a === BEND ? -1 : b === BEND ? 1 : a - b));
+    const name = (k) => {
+      if (k === BEND) return 'Pitch bend';
+      const m = this.#mappings.find((x) => x.cc === Number(k) && x.path);
+      return m ? `CC ${k} · ${this.#slotName(m.slot)} ${m.path}` : `CC ${k}`;
+    };
+    const lanes = [['', 'Add lane…'], ...hidden.map((k) => [k, name(k)]), ['other', 'Other controller…']];
     const select = $('.lanes');
     if (select.options.length !== lanes.length || lanes.some(([val, text], i) => select.options[i].value !== val || select.options[i].text !== text)) {
       select.innerHTML = '';
       for (const [val, text] of lanes) select.append(new Option(text, val));
     }
-    select.value = String(this.#lane);
+    select.value = '';
     select.disabled = off || !has;
+    // The selected points' value, in their lane's terms.
+    const sel = this.#selectedPoints();
+    const val = $('.val');
+    val.disabled = off || !has || !sel;
+    if (active !== val) {
+      const texts = sel ? new Set(sel[1].map((p) => this.#text(sel[0], p.v))) : new Set();
+      val.value = texts.size === 1 ? [...texts][0] : '';
+      val.placeholder = sel ? (sel[0].kind === 'gate' ? 'on / off' : 'mixed') : '–';
+    }
+    $('.simplify').disabled = off || !has || recording || !(v.ccs.length || v.bends.length);
     this.#draw();
   }
 
   #draw() {
     const v = this.#value;
     const notes = this.#notes();
-    const points = this.#points();
     const z = this.#zoom;
     const length = this.#drag?.kind === 'length' && this.#drag.to ? this.#drag.to : v.length ?? 0;
     const end = Math.max(length, ...notes.map((n) => n.t + n.d), ...v.bends.map((b) => b.t), ...v.ccs.map((p) => p.t), this.#position());
@@ -812,7 +1105,7 @@ class Recorder extends HTMLElement {
       if (BLACK.has(n % 12)) out.push(`<rect class="blackrow" x="0" y="${this.#y(n)}" width="${width}" height="${ROW}"/>`);
     }
     out.push(`<rect class="ruler" x="0" y="0" width="${width}" height="${RULER}"/>`);
-    out.push(`<rect class="lane" x="0" y="${this.#laneTop}" width="${width}" height="${LANE}"/>`);
+    for (const l of this.#lanes) out.push(`<rect class="lane" x="0" y="${l.top}" width="${width}" height="${l.h}"/>`);
     const beat = this.#beatMs;
     const beats = v.beats || 4;
     const beatPx = beat * z;
@@ -831,9 +1124,16 @@ class Recorder extends HTMLElement {
         }
       }
     }
-    // The lane's middle: the bend's centre, a centred controller's 64.
-    const mid = this.#laneY(this.#lane === BEND ? 0 : 64);
-    out.push(`<line class="centre" x1="0" y1="${mid}" x2="${width}" y2="${mid}"/>`);
+    // Each lane's middle (the bend's centre, a centred mapping's 64), or a
+    // gate's threshold.
+    for (const l of this.#lanes) {
+      const mid = l.kind === 'bend' ? 0 : l.kind === 'value' && l.m.centred ? 64 : null;
+      if (mid !== null) out.push(`<line class="centre" x1="0" y1="${this.#laneY(l, mid)}" x2="${width}" y2="${this.#laneY(l, mid)}"/>`);
+      if (l.kind === 'gate') {
+        const y = this.#laneY(l, this.#threshold(l) - 0.5);
+        out.push(`<line class="thr" x1="0" y1="${y}" x2="${width}" y2="${y}"><title>On from ${this.#threshold(l)}</title></line>`);
+      }
+    }
     // Past the length: shaded.
     if (length > 0) out.push(`<rect class="past" x="${length * z}" y="${RULER}" width="${Math.max(0, width - length * z)}" height="${height - RULER}"/>`);
 
@@ -848,21 +1148,9 @@ class Recorder extends HTMLElement {
       );
     }
 
-    // The lane: each value held until the next point; before the first, the
+    // The lanes: each value held until the next point; before the first, the
     // bend's centre, or a controller's first value (as replay plays it).
-    if (points.length) {
-      const bend = this.#lane === BEND;
-      let d = `M0 ${this.#laneY(bend ? 0 : points[0].v)}`;
-      for (const b of points) d += ` H${b.t * z} V${this.#laneY(b.v)}`;
-      d += ` H${width}`;
-      out.push(`<path class="bendline" d="${d}"/>`);
-      for (const b of points) {
-        const label = bend ? (b.v / 8192).toFixed(2) : b.v;
-        out.push(
-          `<circle class="point${this.#selected.has(b.id) ? ' sel' : ''}" data-id="${b.id}" data-kind="b" cx="${b.t * z}" cy="${this.#laneY(b.v)}" r="4"><title>${time(b.t)} · ${label}</title></circle>`,
-        );
-      }
-    }
+    for (const l of this.#lanes) out.push(...this.#drawLane(l, width, length));
 
     // The length, its handle, and the playhead.
     if (v.recording) {
@@ -887,11 +1175,117 @@ class Recorder extends HTMLElement {
       if (BLACK.has(n % 12)) keys.push(`<rect class="blackrow" x="0" y="${y}" width="${KEYS}" height="${ROW}"/>`);
       if (n % 12 === 0) keys.push(`<text x="3" y="${y + ROW - 1.5}">${noteName(n)}</text>`);
     }
-    keys.push(`<text x="3" y="${this.#laneTop + 12}">${this.#lane === BEND ? 'Bend' : `CC ${this.#lane}`}</text>`);
+    // Each lane's name: its group (the controller and the object it
+    // writes) over its first lane, what it writes, the range, and × to hide it.
+    for (const l of this.#lanes) {
+      const range =
+        l.kind === 'bend' ? '−1 – 1' : l.kind === 'gate' ? `on from ${this.#threshold(l)}` : l.kind === 'raw' ? '0 – 127'
+          : `${num(mappedOf(l.m, 0))} – ${num(mappedOf(l.m, 127))}${l.m.centred ? ', centred' : ''}`;
+      let y = l.top + 9;
+      keys.push(`<line class="sep" x1="0" y1="${l.top - 0.5}" x2="${KEYS}" y2="${l.top - 0.5}"/>`);
+      if (l.first && l.group) {
+        keys.push(`<text class="grp" x="3" y="${y}"><title>${esc(l.group)}</title>${esc(cut(l.group, 20))}</text>`);
+        y += 9;
+      }
+      const all = l.ms?.length > 1 ? l.ms.map((m) => `${this.#slotName(m.slot)} ${m.path}`).join(', ') : l.m ? `${this.#slotName(l.m.slot)} ${l.m.path}` : l.name;
+      keys.push(`<text x="3" y="${y}"><title>${esc(all)}</title>${esc(cut(l.name, 21))}</text>`);
+      if (y + 9 <= l.top + l.h - 2) keys.push(`<text class="axis" x="3" y="${y + 9}">${esc(range)}</text>`);
+      keys.push(`<text class="x" data-hide="${esc(l.key)}" x="${KEYS - 10}" y="${l.top + 10}"><title>Hide this lane</title>×</text>`);
+    }
     const k = this.$('.keys');
     k.setAttribute('height', height);
     k.innerHTML = keys.join('');
     this.#tickHead();
+  }
+
+  // A lane's drawing: its line and points, a gate's on spans, a target's
+  // travel, and where a loop jumps back.
+  #drawLane(l, width, length) {
+    const out = [];
+    const z = this.#zoom;
+    const points = this.#points(l);
+    if (!points.length) return out;
+    const bend = l.kind === 'bend';
+    const start = bend ? 0 : points[0].v;
+    if (l.kind === 'gate') {
+      // The spans the gate is on.
+      const thr = this.#threshold(l);
+      let from = start >= thr ? 0 : null;
+      for (const b of points) {
+        if (b.v >= thr && from === null) from = b.t;
+        if (b.v < thr && from !== null) {
+          out.push(`<rect class="on" x="${from * z}" y="${l.top + 2}" width="${(b.t - from) * z}" height="${l.h - 4}"/>`);
+          from = null;
+        }
+      }
+      if (from !== null) out.push(`<rect class="on" x="${from * z}" y="${l.top + 2}" width="${Math.max(0, width - from * z)}" height="${l.h - 4}"/>`);
+    }
+    let d = `M0 ${this.#laneY(l, start)}`;
+    for (const b of points) d += ` H${b.t * z} V${this.#laneY(l, b.v)}`;
+    d += ` H${width}`;
+    out.push(`<path class="bendline" d="${d}"/>`);
+    out.push(...this.#drawTravel(l, points, length));
+    // A loop's next pass starts at the first value: where the last differs,
+    // the end shows the jump back.
+    const inside = points.filter((b) => b.t < length);
+    if (length > 0 && inside.length) {
+      const first = bend && inside[0].t > 0 ? 0 : inside[0].v;
+      const last = inside[inside.length - 1].v;
+      if (this.#text(l, first) !== this.#text(l, last)) {
+        const loop = !!this.#value.loop;
+        out.push(
+          `<text class="wrapmark${loop ? ' loop' : ''}" x="${length * z - 13}" y="${l.top + 12}">↺<title>${loop ? 'On a loop, the' : 'If looped, the'} next pass starts at ${this.#text(l, first)}: from ${this.#text(l, last)}, a jump back at the end</title></text>`,
+        );
+      }
+    }
+    for (const b of points) {
+      const raw = bend ? '' : l.kind === 'raw' ? '' : ` (${b.v})`;
+      out.push(
+        `<circle class="point${this.#selected.has(b.id) ? ' sel' : ''}" data-id="${b.id}" data-kind="b" cx="${b.t * z}" cy="${this.#laneY(l, b.v)}" r="4"><title>${time(b.t)} · ${this.#text(l, b.v)}${raw}</title></circle>`,
+      );
+    }
+    return out;
+  }
+
+  // A motor's target lane (a mapping onto .../target): each change's travel
+  // at the motor's moveSpeed (within its limit) and acceleration, as the
+  // master's mirror of its controller has them; red where the next change
+  // comes before the motor arrives (it turns to the new target instead).
+  #drawTravel(l, points, length) {
+    const m = l.m;
+    if (l.kind !== 'value' || !m.path.endsWith('/target') || !length) return [];
+    const base = m.path.slice(0, -'/target'.length);
+    const rpm = this.#read(m.slot, `${base}/moveSpeed`);
+    const acc = this.#read(m.slot, `${base}/acceleration`);
+    const limit = this.#read(m.slot, `${base}/limit`);
+    if (typeof rpm !== 'number' || typeof acc !== 'number') return [];
+    const speed = typeof limit === 'number' && limit > 0 ? Math.min(rpm, limit) : rpm;
+    const inside = points.filter((b) => b.t < length);
+    if (!inside.length) return [];
+    // The changes: from the last value at a loop's start, then each point.
+    const changes = [];
+    let prev = null;
+    if (this.#value.loop) prev = mappedOf(m, inside[inside.length - 1].v);
+    if (inside[0].t > 0 && prev !== null) changes.push({ t: 0, from: prev, to: mappedOf(m, inside[0].v) });
+    if (inside[0].t > 0) prev = mappedOf(m, inside[0].v);
+    for (const b of inside) {
+      const to = mappedOf(m, b.v);
+      if (prev !== null && to !== prev) changes.push({ t: b.t, from: prev, to });
+      prev = to;
+    }
+    const z = this.#zoom;
+    const out = [];
+    changes.forEach((c, i) => {
+      const deg = Math.abs(c.to - c.from);
+      const ms = travel(deg, speed, acc) * 1000;
+      const next = i + 1 < changes.length ? changes[i + 1].t : this.#value.loop ? length + (changes[0]?.t ?? 0) : Infinity;
+      const late = c.t + ms > next;
+      const tip = `${num(c.from)} → ${num(c.to)}: about ${(ms / 1000).toFixed(2)} s at ${num(speed)} rpm and ${num(acc)} rpm/s${late ? '; the next change comes first, so the motor turns to it before arriving' : ''}`;
+      out.push(
+        `<rect class="travel${late ? ' late' : ''}" x="${c.t * z}" y="${l.top + l.h - 4}" width="${Math.max(1.5, ms * z)}" height="3"><title>${esc(tip)}</title></rect>`,
+      );
+    });
+    return out;
   }
 
   #tickHead() {
