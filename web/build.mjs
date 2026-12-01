@@ -5,8 +5,21 @@
 //   node web/build.mjs
 //
 // The header is committed, so building the firmware needs no Node.
+//
+// The flash copy drops whole-line comments, indentation and blank lines
+// (the app slot is short: DESIGN 8), checked to still parse; the sources
+// are what GitHub Pages serves. No element has a line in a template string
+// that starts with //.
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { Script } from 'node:vm';
 import { gzipSync } from 'node:zlib';
+
+const strip = (src) =>
+  src
+    .split('\n')
+    .map((l) => l.trimStart())
+    .filter((l) => l && !l.startsWith('//'))
+    .join('\n') + '\n';
 
 const dir = new URL('./elements/', import.meta.url);
 const out = new URL('../src/photophonique/elements.h', import.meta.url);
@@ -19,7 +32,10 @@ let header = `#pragma once
 namespace photophonique::elements {
 `;
 for (const file of readdirSync(dir).filter((f) => f.endsWith('.js')).sort()) {
-  const js = readFileSync(new URL(file, dir));
+  const source = readFileSync(new URL(file, dir), 'utf8');
+  const size = Buffer.byteLength(source);
+  const js = Buffer.from(strip(source));
+  new Script(js.toString(), { filename: file }); // throws if stripping broke it
   // mtime 0: the same source gives the same bytes.
   const gz = gzipSync(js, { level: 9 });
   gz.writeUInt32LE(0, 4);
@@ -28,13 +44,13 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith('.js')).sort()) {
   const rows = [];
   for (let i = 0; i < bytes.length; i += 16) rows.push(`    ${bytes.slice(i, i + 16).join(', ')},`);
   header += `
-// ${file}: ${js.length} B, ${gz.length} B gzipped.
+// ${file}: ${size} B, ${js.length} B stripped, ${gz.length} B gzipped.
 inline constexpr const char* k${name[0].toUpperCase()}${name.slice(1)}Path = "/ext/${file}";
 inline constexpr uint8_t k${name[0].toUpperCase()}${name.slice(1)}[] = {
 ${rows.join('\n')}
 };
 `;
-  console.log(`${file}: ${js.length} B → ${gz.length} B gzipped`);
+  console.log(`${file}: ${size} B → ${js.length} B stripped → ${gz.length} B gzipped`);
 }
 header += '\n}  // namespace photophonique::elements\n';
 writeFileSync(out, header);
