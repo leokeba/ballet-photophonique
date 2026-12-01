@@ -273,3 +273,56 @@ TEST(ensemble_lost_master_turns_off_what_it_held) {
     CHECK(r.node.out[1].on());
     CHECK(r.node.out[2].on());
 }
+
+// Motors from CC (DESIGN 5.5): the master's mappings onto ballet-motophonique's
+// state nodes (its cec6008), here a stand-in with the same paths and ranges
+// on the node: a position from a lane's range, ping-pong from a gate resting
+// at false, its span.
+TEST(ensemble_controller_mappings_drive_a_motor) {
+    EnsembleRig r;
+    double target = 0, span = 90;
+    bool pingPong = false;
+    {
+        auto& motor = r.node.api.object("motors").object("1");
+        motor.writeAccess(tesser::Access::User);
+        motor.value("target", target).range(-100000, 100000).unit("°");
+        auto& pp = motor.object("pingPong");
+        pp.value("on", pingPong);
+        pp.value("span", span).range(0.1, 3600).unit("°");
+    }
+    r.masterLink.peerSeen(r.nodeMac, "stage-left", r.node.api.schemaHash());
+    r.run();
+    CHECK(r.master.set("/midi/cc/mappings",
+                       R"([{"cc": 20, "slot": 1, "path": "/motors/1/target", "min": -45, "max": 45},
+                           {"cc": 21, "slot": 1, "path": "/motors/1/pingPong/on", "threshold": 64, "rest": "false"},
+                           {"cc": 22, "slot": 1, "path": "/motors/1/pingPong/span", "min": 10, "max": 180}])")
+              .status == tesser::Status::Ok);
+    r.play(0xB0, 20, 127);
+    CHECK(near(target, 45, 1e-4));
+    r.play(0xB0, 20, 0);
+    CHECK(near(target, -45, 1e-4));
+    r.play(0xB0, 20, 64);  // 90° over 127 steps: 0.71° each, sent to 7 digits
+    CHECK(near(target, -45 + 90.0 * 64 / 127, 1e-4));
+    // A sweep faster than the link lands on its last value.
+    {
+        tesser::Lock lock(r.master.api);
+        for (int v = 0; v <= 100; v++) r.midi.message(0xB0, 20, static_cast<uint8_t>(v));
+    }
+    r.run();
+    CHECK(near(target, -45 + 90.0 * 100 / 127, 1e-4));
+    // Ping-pong: on at the threshold, off below, its span from a lane.
+    r.play(0xB0, 22, 127);
+    CHECK(near(span, 180, 1e-4));
+    r.play(0xB0, 22, 0);
+    CHECK(near(span, 10, 1e-4));
+    r.play(0xB0, 21, 64);
+    CHECK(pingPong);
+    r.play(0xB0, 21, 63);
+    CHECK(!pingPong);
+    r.play(0xB0, 21, 127);
+    CHECK(pingPong);
+    // All notes off rests it.
+    r.play(0xB0, 123, 0);
+    CHECK(!pingPong);
+    CHECK(r.midi.controllers.error().empty());
+}
