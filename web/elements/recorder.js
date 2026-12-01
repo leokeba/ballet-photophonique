@@ -87,13 +87,50 @@ const splitPath = (p) => {
   const s = p.split('/').filter(Boolean);
   return s.length > 2 ? ['/' + s.slice(0, 2).join('/'), s.slice(2).join('/')] : ['', s.join('/')];
 };
-// The seconds a move of `deg` takes at `rpm` (at most), `acc` rpm/s (0: at once).
-const travel = (deg, rpm, acc) => {
-  const v = rpm * 6;
-  const a = acc * 6;
-  if (!(v > 0)) return 0;
-  if (!(a > 0)) return deg / v;
-  return deg >= (v * v) / a ? deg / v + v / a : 2 * Math.sqrt(deg / a);
+// A move as the motor plans it (TesserMotion, as ballet-motophonique
+// describes it, 2026-12-01): from position p (°) at signed speed v (°/s) to
+// `to`, at most vmax °/s, accelerating and braking at a °/s². Moving away,
+// or too fast to stop there, it brakes to rest first; otherwise it goes on
+// from its speed: a trapezoid, a triangle when short. Segments of constant
+// acceleration, {t (s), a}.
+const plan = (p, v, to, vmax, a) => {
+  const segs = [];
+  const seg = (t, acc) => {
+    if (!(t > 0)) return;
+    segs.push({ t, a: acc });
+    p += v * t + (acc * t * t) / 2;
+    v += acc * t;
+  };
+  if (v && (Math.sign(v) !== Math.sign(to - p) || (v * v) / (2 * a) > Math.abs(to - p))) {
+    seg(Math.abs(v) / a, -Math.sign(v) * a);
+    v = 0;
+  }
+  const s = Math.sign(to - p);
+  let u = Math.abs(v);
+  if (u > vmax) {
+    seg((u - vmax) / a, -s * a); // a limit lowered meanwhile
+    u = vmax;
+  }
+  const dist = Math.abs(to - p);
+  if (!s) return segs;
+  const peak = Math.min(vmax, Math.sqrt((2 * a * dist + u * u) / 2));
+  const accel = (peak * peak - u * u) / (2 * a);
+  const brake = (peak * peak) / (2 * a);
+  seg((peak - u) / a, s * a);
+  seg(Math.max(0, (dist - accel - brake) / vmax), 0);
+  seg(peak / a, -s * a);
+  return segs;
+};
+// Where a planned move is after t seconds: {p, v}.
+const along = (p, v, segs, t) => {
+  for (const g of segs) {
+    const d = Math.min(t, g.t);
+    p += v * d + (g.a * d * d) / 2;
+    v += g.a * d;
+    t -= d;
+    if (t <= 0) break;
+  }
+  return { p, v };
 };
 const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
@@ -1247,40 +1284,64 @@ class Recorder extends HTMLElement {
     return out;
   }
 
-  // A motor's target lane (a mapping onto .../target): each change's travel
-  // at the motor's moveSpeed (within its limit) and acceleration, as the
-  // master's mirror of its controller has them; red where the next change
-  // comes before the motor arrives (it turns to the new target instead).
+  // A motor's target lane (a mapping onto .../target): each change's travel,
+  // as the master's mirror of its controller gives the motor's settings.
+  // Its speed is the least of moveSpeed, limit, and the step generator's
+  // maxSpeed (µsteps/s, through microsteps, stepsPerTurn and ratio); its
+  // acceleration brakes too (0: as fast as it goes); targets are clamped to
+  // its travel window. A change mid-move goes on from the motor's speed.
+  // Red where the next change comes before the motor arrives. A few ms off
+  // (whole µsteps/s, the first pulse, ~30 queued pulses before a retarget).
   #drawTravel(l, points, length) {
     const m = l.m;
     if (l.kind !== 'value' || !m.path.endsWith('/target') || !length) return [];
     const base = m.path.slice(0, -'/target'.length);
-    const rpm = this.#read(m.slot, `${base}/moveSpeed`);
-    const acc = this.#read(m.slot, `${base}/acceleration`);
-    const limit = this.#read(m.slot, `${base}/limit`);
-    if (typeof rpm !== 'number' || typeof acc !== 'number') return [];
-    const speed = typeof limit === 'number' && limit > 0 ? Math.min(rpm, limit) : rpm;
+    const get = (p) => {
+      const x = this.#read(m.slot, `${base}/${p}`);
+      return typeof x === 'number' ? x : undefined;
+    };
+    const rpm = get('moveSpeed');
+    const acc = get('acceleration');
+    if (rpm === undefined || acc === undefined) return [];
+    const caps = [rpm, get('limit') || Infinity];
+    const [steps, micro, ratio, max] = [get('mechanics/stepsPerTurn'), get('microsteps'), get('mechanics/ratio'), get('settings/maxSpeed')];
+    if (steps && micro && ratio && max) caps.push((max / (steps * micro)) * 60 * ratio);
+    const speed = Math.min(...caps);
+    if (!(speed > 0)) return [];
+    const lo = get('mechanics/travelMin') ?? -Infinity;
+    const hi = get('mechanics/travelMax') ?? Infinity;
+    const deg = (v) => clamp(mappedOf(m, v), lo, hi);
     const inside = points.filter((b) => b.t < length);
     if (!inside.length) return [];
     // The changes: from the last value at a loop's start, then each point.
     const changes = [];
-    let prev = null;
-    if (this.#value.loop) prev = mappedOf(m, inside[inside.length - 1].v);
-    if (inside[0].t > 0 && prev !== null) changes.push({ t: 0, from: prev, to: mappedOf(m, inside[0].v) });
-    if (inside[0].t > 0) prev = mappedOf(m, inside[0].v);
+    const loop = !!this.#value.loop;
+    let prev = loop ? deg(inside[inside.length - 1].v) : deg(inside[0].v);
+    if (inside[0].t > 0 && loop) changes.push({ t: 0, to: deg(inside[0].v) });
+    if (inside[0].t > 0) prev = deg(inside[0].v);
     for (const b of inside) {
-      const to = mappedOf(m, b.v);
-      if (prev !== null && to !== prev) changes.push({ t: b.t, from: prev, to });
+      const to = deg(b.v);
+      if (to !== prev || (changes.length && b.t === 0)) changes.push({ t: b.t, to });
       prev = to;
     }
+    const vmax = speed * 6;
+    const a = acc > 0 ? acc * 6 : 1e9;
     const z = this.#zoom;
     const out = [];
+    // The motor: at rest where the pass starts, then each change's plan.
+    let at = { p: loop ? deg(inside[inside.length - 1].v) : deg(inside[0].v), v: 0 };
+    let since = 0;
+    let segs = [];
     changes.forEach((c, i) => {
-      const deg = Math.abs(c.to - c.from);
-      const ms = travel(deg, speed, acc) * 1000;
-      const next = i + 1 < changes.length ? changes[i + 1].t : this.#value.loop ? length + (changes[0]?.t ?? 0) : Infinity;
+      at = along(at.p, at.v, segs, (c.t - since) / 1000);
+      since = c.t;
+      const from = at.p;
+      segs = plan(at.p, at.v, c.to, vmax, a);
+      const ms = segs.reduce((t, g) => t + g.t, 0) * 1000;
+      if (!(ms > 0)) return;
+      const next = i + 1 < changes.length ? changes[i + 1].t : loop ? length + (changes[0]?.t ?? 0) : Infinity;
       const late = c.t + ms > next;
-      const tip = `${num(c.from)} → ${num(c.to)}: about ${(ms / 1000).toFixed(2)} s at ${num(speed)} rpm and ${num(acc)} rpm/s${late ? '; the next change comes first, so the motor turns to it before arriving' : ''}`;
+      const tip = `${num(from)} → ${num(c.to)}: about ${(ms / 1000).toFixed(2)} s at ${num(speed)} rpm, ${acc > 0 ? `${num(acc)} rpm/s` : 'acceleration as fast as it goes'}${late ? '; the next change comes first, so the motor turns to it before arriving' : ''}`;
       out.push(
         `<rect class="travel${late ? ' late' : ''}" x="${c.t * z}" y="${l.top + l.h - 4}" width="${Math.max(1.5, ms * z)}" height="3"><title>${esc(tip)}</title></rect>`,
       );
