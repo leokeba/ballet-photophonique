@@ -14,13 +14,14 @@
          releases over USB, which the workflow copies next to it, then sets up
          the controller's Wi-Fi (section 9.7.1). -->
     <script>
-      // midi.js and recorder.js: the MIDI keyboard and the recorder's
-      // elements, from this page's origin, since an HTTPS page can't load
-      // them from a controller's http:// address.
+      // midi.js, recorder.js and controllers.js: the MIDI keyboard's, the
+      // recorder's and the controller mappings' elements, from this page's
+      // origin, since an HTTPS page can't load them from a controller's
+      // http:// address.
       window.TESSER = {
         launcher: true,
         title: 'Ballet Photophonique',
-        scripts: ['midi.js', 'recorder.js'],
+        scripts: ['midi.js', 'recorder.js', 'controllers.js'],
         firmware: {
           images: [
             {

@@ -219,7 +219,11 @@ void describe(Object& o, Midi& midi) {
         .ui("hidden");
     o.action("off", [&midi] { midi.allNotesOff(); }).label("All notes off").ui("icon", "stop");
 
-    auto& cc = o.object("cc").label("Controllers").doc("Control change: each controller's value, and what it writes");
+    auto& cc = o.object("cc")
+                   .label("Controllers")
+                   .doc("Control change: each controller's value, and what it writes")
+                   .ui("widget", "x-cc")
+                   .ui("script", elements::kControllersPath);
     describe(cc, midi.controllers);
 }
 

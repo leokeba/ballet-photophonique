@@ -122,6 +122,7 @@ extern "C" void app_main() {
     api.mount("ensemble", ensemble).label("Ensemble").ui("icon", "link");
     namespace el = photophonique::elements;
     dev.web().asset(el::kMidiPath, el::kMidi, sizeof(el::kMidi), "text/javascript", true);
+    dev.web().asset(el::kControllersPath, el::kControllers, sizeof(el::kControllers), "text/javascript", true);
     api.mount("recorder", recorder).label("Recorder").ui("icon", "target");
     dev.web().asset(el::kRecorderPath, el::kRecorder, sizeof(el::kRecorder), "text/javascript", true);
     addViews(api);

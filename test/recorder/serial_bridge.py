@@ -11,7 +11,7 @@ import http.server, json, os, sys, threading, time, urllib.parse, serial
 port, dev, repo, dist = int(sys.argv[1]), sys.argv[2], sys.argv[3], os.path.abspath(sys.argv[4])
 files = {"/": (f"{repo}/pages/index.html", "text/html"), "/index.html": (f"{repo}/pages/index.html", "text/html"),
          "/ui.js": (f"{dist}/ui.js", "text/javascript")}
-for el in ("midi", "recorder"):
+for el in ("midi", "recorder", "controllers"):
     for p in (f"/{el}.js", f"/ext/{el}.js", f"/api/ext/{el}.js"):
         files[p] = (f"{repo}/web/elements/{el}.js", "text/javascript")
 s = serial.serial_for_url(dev, do_not_open=True); s.baudrate = 115200; s.timeout = 0.05

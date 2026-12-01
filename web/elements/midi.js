@@ -18,7 +18,8 @@
 // - edits the keys: click one (shift-click: a range, or play keys with Learn
 //   on), then choose its output and, for a single key, its frequency. An
 //   output may be another controller's (DESIGN 5.7): 10 × slot + output,
-//   offered for each slot /midi/keys/nodes names.
+//   offered for each slot /midi/keys/nodes names, but not for a controller
+//   the master's mirror shows without outputs (a motor node).
 
 const LOW = 21; // A0
 const HIGH = 108; // C8
@@ -215,7 +216,7 @@ class Midi extends HTMLElement {
 
   set value(v) {
     this.#value = v && typeof v === 'object' ? v : this.#value;
-    if (JSON.stringify(this.#value.nodes ?? []) !== this.#nodes) this.#outputs();
+    if (JSON.stringify(this.#slots()) !== this.#nodes) this.#outputs();
     this.#paint();
   }
   get value() {
@@ -467,8 +468,25 @@ class Midi extends HTMLElement {
 
   // A button per output: none, this controller's, then each named slot's
   // (as many as here: the ensemble's controllers are alike).
+  // The slots offered: each named one, but not a controller that has no
+  // outputs (a motor node, ballet-motophonique), as the master's mirror of
+  // it under /peers shows, unless keys already play it.
+  #slots() {
+    const outs = this.#value.outputs ?? [];
+    return (this.#value.nodes ?? []).map((name, i) => {
+      if (!name) return '';
+      let peer;
+      try {
+        peer = this.tesser?.get(`/peers/${name}`);
+      } catch {}
+      const known = peer && typeof peer === 'object' && Object.keys(peer).length;
+      const used = outs.some((t) => t >= 10 && Math.floor(t / 10) === i + 1);
+      return known && !('outputs' in peer) && !used ? '' : name;
+    });
+  }
+
   #outputs() {
-    const nodes = this.#value.nodes ?? [];
+    const nodes = this.#slots();
     this.#nodes = JSON.stringify(nodes);
     const box = this.$('.outs');
     box.innerHTML = '';

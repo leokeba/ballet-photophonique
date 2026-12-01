@@ -77,6 +77,7 @@ jobs:
       files: |
         web/elements/midi.js
         web/elements/recorder.js
+        web/elements/controllers.js
       tesserui-ref: ${{ fromJSON(needs.firmware.outputs.dependencies)['leokeba/TesserUI'] }}
 
   # The launcher (TesserUI's DESIGN.md section 9.7): the controllers reached
@@ -118,7 +119,7 @@ jobs:
       # from launcher.js beside it, the widgets few pages use from ui/, and
       # the flasher from flash/.
       - name: Site
-        run: mkdir _site && cp pages/index.html TesserUI/web/dist/ui.js TesserUI/web/dist/launcher.js web/elements/midi.js web/elements/recorder.js _site/ && cp -R TesserUI/web/dist/flash _site/flash && cp -R TesserUI/web/dist/ui _site/ui
+        run: mkdir _site && cp pages/index.html TesserUI/web/dist/ui.js TesserUI/web/dist/launcher.js web/elements/midi.js web/elements/recorder.js web/elements/controllers.js _site/ && cp -R TesserUI/web/dist/flash _site/flash && cp -R TesserUI/web/dist/ui _site/ui
       # A page can't read release assets from GitHub (no CORS): the flasher
       # finds them next to it.
       - name: The firmware the launcher installs

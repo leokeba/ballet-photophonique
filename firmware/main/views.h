@@ -31,6 +31,8 @@ inline void addViews(tesser::Api& api) {
     }
     card.row().node("/outputs/off").node("/midi/off");
     play.card("Pitch bend").node("/midi/bend");
+    // A MIDI controller's knobs: what each drives, learnt here.
+    play.card("Controllers").widget("x-cc", "/midi/cc").hint("script", photophonique::elements::kControllersPath);
 
     // Recording needs the keyboard on screen too. The keyboard and the
     // recordings side by side, the piano roll across the page under them
@@ -39,6 +41,7 @@ inline void addViews(tesser::Api& api) {
     auto& record = views.page("record", "Record").icon("target");
     record.card("Keyboard").widget("x-midi", "/midi/keys").hint("script", photophonique::elements::kMidiPath);
     record.card("Recordings").node("/recorder/recordings").node("/recorder/upload");
+    record.card("Controllers").widget("x-cc", "/midi/cc").hint("script", photophonique::elements::kControllersPath);
     record.card("Recorder")
         .widget("x-recorder", "/recorder")
         .hint("script", photophonique::elements::kRecorderPath);
