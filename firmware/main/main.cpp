@@ -73,6 +73,11 @@ extern "C" void app_main() {
     // show, by NowTP otherwise — on by default, the primary way Leo configures
     // the boards — each streamed to by a master with nine slots.
     espNow.mountPeers(true).maxCalls(10);
+    // Several access points under one name on different channels split the
+    // nodes by channel (DESIGN 5.7): every controller prefers channel 1, so
+    // the group stays together where an access point is heard there, and
+    // joins any other when none is (strict at /sys/nowtp/channelLock).
+    espNow.channel(1).channelLock(tesserkit::NowTp::Lock::Prefer);
     // A node handles its master's writes in UDP's own task: in TesserKIT's
     // (its default since v0.1.14) they wait about 10 ms more.
     udp.maxCalls(10).ownTask(true);
