@@ -205,6 +205,45 @@ TEST(smf_refuses_what_it_cant_read) {
     CHECK_EQ(out.notes.size(), 0u);  // untouched
 }
 
+TEST(smf_counts_every_track_against_the_limits) {
+    // Two tracks of 600 notes each: each within the limit, not together.
+    auto notes = [](int count) {
+        std::string b;
+        for (int i = 0; i < count; i++) b += bytes({0x00, 0x90, 60, 100, 0x10, 0x80, 60, 0});
+        return chunk("MTrk", b + bytes({0x00, 0xFF, 0x2F, 0x00}));
+    };
+    std::string header = chunk("MThd", bytes({0, 1, 0, 2, 0x01, 0xE0}));
+    Clip out;
+    CHECK_EQ(std::string(smf::read(header + notes(600) + notes(600), out)), "more than 1024 notes");
+    CHECK(smf::read(header + notes(600) + notes(424), out) == nullptr);
+    CHECK_EQ(out.notes.size(), 1024u);
+    // At most 128 tracks.
+    std::string empty = chunk("MTrk", bytes({0x00, 0xFF, 0x2F, 0x00}));
+    std::string many;
+    for (int i = 0; i < 128; i++) many += empty;
+    CHECK(smf::read(chunk("MThd", bytes({0, 1, 0, 128, 0x01, 0xE0})) + many, out) == nullptr);
+    CHECK_EQ(std::string(smf::read(chunk("MThd", bytes({0, 1, 0, 129, 0x01, 0xE0})) + many + empty, out)),
+             "more than 128 tracks");
+}
+
+TEST(smf_reads_the_end_marker_through_a_later_tempo) {
+    // Track 0: the end marker at 960; track 1: 240 BPM from 480, 60 BPM from
+    // 1440 (after the marker, so not in its time).
+    std::string header = chunk("MThd", bytes({0, 1, 0, 2, 0x01, 0xE0}));
+    std::string t0 = chunk("MTrk", bytes({0x00, 0x90, 60, 100,                  //
+                                          0x87, 0x40, 0xFF, 0x06, 0x03, 'e', 'n', 'd',  // at 960
+                                          0x87, 0x40, 0x80, 60, 0,             // at 1920
+                                          0x00, 0xFF, 0x2F, 0x00}));
+    std::string t1 = chunk("MTrk", bytes({0x83, 0x60, 0xFF, 0x51, 0x03, 0x03, 0xD0, 0x90,  // at 480: 250000
+                                          0x87, 0x40, 0xFF, 0x51, 0x03, 0x0F, 0x42, 0x40,  // at 1440: 1000000
+                                          0x00, 0xFF, 0x2F, 0x00}));
+    Clip c;
+    CHECK(smf::read(header + t0 + t1, c) == nullptr);
+    CHECK_EQ(c.length, 750u);  // 500 ms, then 250
+    CHECK_EQ(c.notes.size(), 1u);
+    CHECK_EQ(c.notes[0].d, 2000u);  // 500 + 2 × 250 + 1000: past the end, kept
+}
+
 TEST(recorder_takes_start_at_their_first_note) {
     RecRig r;
     CHECK_EQ(r.call("/recorder/record"), "ok");

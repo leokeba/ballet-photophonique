@@ -33,10 +33,13 @@ private:
 };
 
 // An upload collected in memory, then stored (outside the API lock until
-// then, as file transfers run).
+// then, as file transfers run). Its announced size is taken at once: grown
+// by doubling, the buffer would need half as much again, in one block.
 class ClipSink : public tesser::FileSink {
 public:
-    ClipSink(Recorder& r, std::string name) : recorder_(r), name_(std::move(name)) {}
+    ClipSink(Recorder& r, std::string name, uint64_t size) : recorder_(r), name_(std::move(name)) {
+        if (size <= kMaxFile) data_.reserve(static_cast<size_t>(size));
+    }
     Check write(const uint8_t* data, size_t len) override {
         if (data_.size() + len > kMaxFile) return Check::fail(Status::TooLarge, "at most 64 KB");
         data_.append(reinterpret_cast<const char*>(data), len);
@@ -161,8 +164,8 @@ void describe(Object& o, Recorder& r) {
                             req.filename = name + ".mid";
                             return std::unique_ptr<tesser::FileSource>(new StringSource(std::move(data)));
                         })
-                        .upload([&r, name](FileRequest&) {
-                            return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name));
+                        .upload([&r, name](FileRequest& req) {
+                            return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name, req.size));
                         })
                         .maxSize(kMaxFile)
                         .contentType("audio/midi")
@@ -189,7 +192,7 @@ void describe(Object& o, Recorder& r) {
                 req.refuse(c.status, req.filename.empty() ? "the file has no name" : c.message);
                 return nullptr;
             }
-            return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name));
+            return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name, req.size));
         })
         .maxSize(kMaxFile)
         .accept(".mid,.midi")

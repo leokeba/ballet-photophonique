@@ -136,11 +136,87 @@ struct Reader {
     }
 };
 
-struct In {
-    uint32_t tick;
-    uint32_t seq;  // the file's order, for a stable merge
-    uint8_t status, a, b;
-    uint32_t tempo;  // a tempo event's µs per quarter note
+// A file's tracks are merged as they are read, a cursor in each, rather than
+// gathered into one list and sorted: a list of every event took up to 64 KB
+// in one block before the limits were checked, more than a board without
+// PSRAM has free, and a failed allocation aborts (no exceptions).
+constexpr uint32_t kMaxTracks = 128;
+
+// One event of a track, as far as a recording is concerned.
+struct Event {
+    uint8_t status = 0;  // 0x80, 0x90, 0xB0, 0xE0, 0xFF for a tempo, 0 for anything else
+    uint8_t a = 0, b = 0;
+    uint32_t tempo = 0;  // µs per quarter note
+    uint8_t beats = 0;   // a time signature's, 0 if none
+    bool marker = false; // the end marker
+    bool end = false;    // the end of the track
+};
+
+// Reads the event after its delta time. Null, or why the track is unreadable.
+const char* decode(Reader& tr, uint8_t& running, Event& e) {
+    e = Event();
+    uint8_t s = tr.p < tr.end ? *tr.p : 0;
+    if (s & 0x80) {
+        tr.byte();
+    } else {
+        if (!running) return "data without a status";
+        s = running;
+    }
+    if (s == 0xFF) {
+        uint8_t type = tr.byte();
+        uint32_t len = tr.vlq();
+        const uint8_t* body = tr.p;
+        tr.skip(len);
+        if (!tr.ok) return "truncated track";
+        if (type == 0x2F) {
+            e.end = true;
+        } else if (type == 0x51 && len == 3) {
+            e.tempo = static_cast<uint32_t>(body[0] << 16 | body[1] << 8 | body[2]);
+            if (e.tempo) e.status = 0xFF;
+        } else if (type == 0x58 && len >= 1) {
+            e.beats = body[0] ? body[0] : uint8_t{4};
+        } else if (type == 0x06 && len == 3 && memcmp(body, kEndMarker, 3) == 0) {
+            e.marker = true;
+        }
+        return nullptr;
+    }
+    if (s == 0xF0 || s == 0xF7) {
+        tr.skip(tr.vlq());
+        return tr.ok ? nullptr : "truncated track";
+    }
+    if (s >= 0xF0) return "unexpected system message";
+    running = s;
+    uint8_t a = tr.byte() & 0x7F;
+    uint8_t b = 0;
+    uint8_t kind = s & 0xF0;
+    if (kind != 0xC0 && kind != 0xD0) b = tr.byte() & 0x7F;
+    if (!tr.ok) return "truncated track";
+    if (kind == 0x80 || kind == 0x90 || kind == 0xE0 || (kind == 0xB0 && (a <= 120 || a == 123))) {
+        e.status = kind;
+        e.a = a;
+        e.b = b;
+    }
+    return nullptr;
+}
+
+// A track being read: its next event is at `tick`, unless it is done.
+struct Cursor {
+    Reader r;
+    uint32_t tick = 0;
+    uint8_t running = 0;
+    bool done = false;
+
+    // Reads the next delta time, or ends at the end of the track's bytes.
+    const char* advance() {
+        if (!r.left()) {
+            done = true;
+            return nullptr;
+        }
+        uint32_t delta = r.vlq();
+        if (delta > 0x0FFFFFFF - tick) return "file too long";
+        tick += delta;
+        return nullptr;
+    }
 };
 
 }  // namespace
@@ -169,8 +245,10 @@ const char* read(std::string_view data, Clip& clip) {
         smpteMs = 1000.0 / (rate * perFrame);
     }
 
-    std::vector<In> events;
-    uint32_t seq = 0;
+    // First, each track on its own: its structure, what it holds against the
+    // limits, the metre, the end marker (the file's last), the end.
+    std::vector<Cursor> cursors;
+    size_t notes = 0, bends = 0, ccs = 0;
     uint32_t endTick = 0;
     int beats = 0;
     bool marked = false;
@@ -186,61 +264,31 @@ const char* read(std::string_view data, Clip& clip) {
             t--;
             continue;
         }
-        Reader tr{r.p, r.p + length};
+        Cursor track;
+        track.r = Reader{r.p, r.p + length};
         r.skip(length);
-        uint32_t tick = 0;
-        uint8_t running = 0;
-        while (tr.ok && tr.left()) {
-            uint32_t delta = tr.vlq();
-            if (delta > 0x0FFFFFFF - tick) return "file too long";
-            tick += delta;
-            uint8_t s = tr.p < tr.end ? *tr.p : 0;
-            if (s & 0x80) {
-                tr.byte();
-            } else {
-                if (!running) return "data without a status";
-                s = running;
+        Cursor scan = track;
+        Event e;
+        while (true) {
+            if (const char* why = scan.advance()) return why;
+            if (scan.done) break;
+            if (const char* why = decode(scan.r, scan.running, e)) return why;
+            if (e.end) break;
+            if (e.beats && !beats) beats = e.beats;
+            if (e.marker) {
+                marked = true;
+                markTick = scan.tick;
             }
-            if (s == 0xFF) {
-                uint8_t type = tr.byte();
-                uint32_t len = tr.vlq();
-                const uint8_t* body = tr.p;
-                tr.skip(len);
-                if (!tr.ok) break;
-                if (type == 0x2F) break;  // end of track
-                if (type == 0x51 && len == 3) {
-                    uint32_t tempo = static_cast<uint32_t>(body[0] << 16 | body[1] << 8 | body[2]);
-                    if (tempo) events.push_back({tick, seq++, 0xFF, 0, 0, tempo});
-                } else if (type == 0x58 && len >= 1 && !beats) {
-                    beats = body[0] ? body[0] : 4;
-                } else if (type == 0x06 && len == 3 && memcmp(body, kEndMarker, 3) == 0) {
-                    marked = true;
-                    markTick = tick;
-                }
-                continue;
-            }
-            if (s == 0xF0 || s == 0xF7) {
-                tr.skip(tr.vlq());
-                continue;
-            }
-            if (s >= 0xF0) return "unexpected system message";
-            running = s;
-            uint8_t a = tr.byte() & 0x7F;
-            uint8_t b = 0;
-            uint8_t kind = s & 0xF0;
-            if (kind != 0xC0 && kind != 0xD0) b = tr.byte() & 0x7F;
-            if (kind == 0x80 || kind == 0x90 || kind == 0xE0 || (kind == 0xB0 && (a <= 120 || a == 123))) {
-                events.push_back({tick, seq++, kind, a, b, 0});
-            }
+            if (e.status == 0x90 && e.b && ++notes > kMaxNotes) return "more than 1024 notes";
+            if (e.status == 0xB0 && e.a < 120 && ++ccs > kMaxCcs) return "more than 1024 controller points";
+            if (e.status == 0xE0 && ++bends > kMaxBends) return "more than 1024 pitch bend points";
         }
-        if (!tr.ok) return "truncated track";
-        endTick = std::max(endTick, tick);
+        endTick = std::max(endTick, scan.tick);
+        if (cursors.size() >= kMaxTracks) return "more than 128 tracks";
+        if (cursors.empty()) cursors.reserve(std::min(tracks, kMaxTracks));
+        cursors.push_back(track);
     }
     if (!r.ok) return "truncated file";
-
-    std::stable_sort(events.begin(), events.end(), [](const In& x, const In& y) {
-        return x.tick != y.tick ? x.tick < y.tick : x.seq < y.seq;
-    });
 
     // Ticks to milliseconds through the tempo map.
     uint32_t tempo = 500000;
@@ -254,6 +302,9 @@ const char* read(std::string_view data, Clip& clip) {
     auto toMs = [](double v) { return static_cast<uint32_t>(lround(v)); };
 
     Clip c;
+    c.notes.reserve(notes);
+    c.bends.reserve(bends);
+    c.ccs.reserve(ccs);
     uint32_t open[128];  // index in c.notes + 1, 0 if none
     for (auto& o : open) o = 0;
     auto close = [&](uint8_t n, uint32_t at) {
@@ -262,40 +313,57 @@ const char* read(std::string_view data, Clip& clip) {
         note.d = at > note.t ? at - note.t : 1;
         open[n] = 0;
     };
-    for (const In& e : events) {
-        double now = ms(e.tick);
+    // The marker's time, once the tempo map is known up to it.
+    double markMs = -1;
+
+    // Then the tracks merged in time, the earlier track first at one tick.
+    for (Cursor& k : cursors) {
+        if (const char* why = k.advance()) return why;
+    }
+    while (true) {
+        Cursor* next = nullptr;
+        for (Cursor& k : cursors) {
+            if (!k.done && (!next || k.tick < next->tick)) next = &k;
+        }
+        if (!next) break;
+        if (marked && markMs < 0 && next->tick > markTick) markMs = ms(markTick);
+        Event e;
+        if (const char* why = decode(next->r, next->running, e)) return why;
+        const uint32_t tick = next->tick;
+        if (e.end) {
+            next->done = true;
+        } else if (const char* why = next->advance()) {
+            return why;
+        }
+        if (!e.status) continue;
+        double now = ms(tick);
         if (now > kMaxLength) return "longer than 4 hours";
         uint32_t at = toMs(now);
-        if (e.status == 0xFF) {
-            if (smpteMs == 0) {
-                mapMs = now;
-                mapTick = e.tick;
-                tempo = e.tempo;
-            }
-            if (!firstTempo) firstTempo = e.tempo;
-            continue;
-        }
         switch (e.status) {
+            case 0xFF:
+                if (smpteMs == 0) {
+                    mapMs = now;
+                    mapTick = tick;
+                    tempo = e.tempo;
+                }
+                if (!firstTempo) firstTempo = e.tempo;
+                break;
             case 0x90:
+                close(e.a, at);
                 if (e.b) {
-                    close(e.a, at);
-                    if (c.notes.size() >= kMaxNotes) return "more than 1024 notes";
                     Note note;
                     note.t = at;
                     note.n = e.a;
                     note.v = e.b;
                     c.notes.push_back(note);
                     open[e.a] = static_cast<uint32_t>(c.notes.size());
-                    break;
                 }
-                close(e.a, at);
                 break;
             case 0x80:
                 close(e.a, at);
                 break;
             case 0xB0:
                 if (e.a < 120) {
-                    if (c.ccs.size() >= kMaxCcs) return "more than 1024 controller points";
                     CcPoint p;
                     p.t = at;
                     p.c = e.a;
@@ -306,7 +374,6 @@ const char* read(std::string_view data, Clip& clip) {
                 for (uint8_t n = 0; n < 128; n++) close(n, at);
                 break;
             case 0xE0: {
-                if (c.bends.size() >= kMaxBends) return "more than 1024 pitch bend points";
                 BendPoint b;
                 b.t = at;
                 b.v = static_cast<int16_t>((e.b << 7 | e.a) - 8192);
@@ -317,25 +384,12 @@ const char* read(std::string_view data, Clip& clip) {
                 break;
         }
     }
-    // The marker's tick through the tempo map: the events are past it all.
-    auto msAt = [&](uint32_t tick) {
-        uint32_t t = 500000, at = 0;
-        double base = 0;
-        if (smpteMs > 0) return tick * smpteMs;
-        for (const In& e : events) {
-            if (e.status != 0xFF || e.tick > tick) continue;
-            base += (e.tick - at) * (t / 1000.0) / (division & 0x7FFF);
-            at = e.tick;
-            t = e.tempo;
-        }
-        return base + (tick - at) * (t / 1000.0) / (division & 0x7FFF);
-    };
     double endMs = ms(endTick);
     if (endMs > kMaxLength) return "longer than 4 hours";
     uint32_t end = toMs(endMs);
     for (uint8_t n = 0; n < 128; n++) close(n, end);
     if (marked) {
-        end = toMs(msAt(markTick));
+        end = toMs(markMs < 0 ? ms(markTick) : markMs);
     } else {
         for (const Note& n : c.notes) end = std::max(end, n.t + n.d);
         for (const BendPoint& b : c.bends) end = std::max(end, b.t);

@@ -258,6 +258,9 @@ uint64_t Recorder::playDue(uint64_t now) {
 
 void Recorder::rebuild() {
     events_.clear();
+    // At most: the first bend, each note's on and off, each controller's
+    // first value; reserved in one block rather than grown by doubling.
+    events_.reserve(1 + 2 * clip_.notes.size() + clip_.bends.size() + 2 * clip_.ccs.size());
     const uint32_t length = clip_.length;
     size_t firstBend = 0;
     if (!clip_.bends.empty()) {
