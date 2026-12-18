@@ -279,7 +279,7 @@ const char* read(std::string_view data, Clip& clip) {
                 marked = true;
                 markTick = scan.tick;
             }
-            if (e.status == 0x90 && e.b && ++notes > kMaxNotes) return "more than 1024 notes";
+            if (e.status == 0x90 && e.b && ++notes > kMaxNotes) return "more than 1536 notes";
             if (e.status == 0xB0 && e.a < 120 && ++ccs > kMaxCcs) return "more than 1024 controller points";
             if (e.status == 0xE0 && ++bends > kMaxBends) return "more than 1024 pitch bend points";
         }

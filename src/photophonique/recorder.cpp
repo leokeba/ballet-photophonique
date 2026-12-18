@@ -447,7 +447,7 @@ void Recorder::restartPass() {
 void Recorder::full() {
     if (fullSaid_) return;
     fullSaid_ = true;
-    if (nodes.full) nodes.full->emit("the recording is full: 1024 notes, bend points or controller points");
+    if (nodes.full) nodes.full->emit("the recording is full: 1536 notes, or 1024 bend points or controller points");
 }
 
 void Recorder::finishTake(uint32_t at) {
@@ -604,7 +604,7 @@ Check Recorder::edit(JsonVariantConst body) {
         }
         ccsLeft++;
     }
-    if (notesLeft > kMaxNotes) return Check::fail(Status::TooLarge, "more than 1024 notes");
+    if (notesLeft > kMaxNotes) return Check::fail(Status::TooLarge, "more than 1536 notes");
     if (bendsLeft > kMaxBends) return Check::fail(Status::TooLarge, "more than 1024 bend points");
     if (ccsLeft > kMaxCcs) return Check::fail(Status::TooLarge, "more than 1024 controller points");
 

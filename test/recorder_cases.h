@@ -206,7 +206,7 @@ TEST(smf_refuses_what_it_cant_read) {
 }
 
 TEST(smf_counts_every_track_against_the_limits) {
-    // Two tracks of 600 notes each: each within the limit, not together.
+    // Two tracks of 800 notes each: each within the limit, not together.
     auto notes = [](int count) {
         std::string b;
         for (int i = 0; i < count; i++) b += bytes({0x00, 0x90, 60, 100, 0x10, 0x80, 60, 0});
@@ -214,9 +214,9 @@ TEST(smf_counts_every_track_against_the_limits) {
     };
     std::string header = chunk("MThd", bytes({0, 1, 0, 2, 0x01, 0xE0}));
     Clip out;
-    CHECK_EQ(std::string(smf::read(header + notes(600) + notes(600), out)), "more than 1024 notes");
-    CHECK(smf::read(header + notes(600) + notes(424), out) == nullptr);
-    CHECK_EQ(out.notes.size(), 1024u);
+    CHECK_EQ(std::string(smf::read(header + notes(800) + notes(800), out)), "more than 1536 notes");
+    CHECK(smf::read(header + notes(800) + notes(736), out) == nullptr);
+    CHECK_EQ(out.notes.size(), 1536u);
     // At most 128 tracks.
     std::string empty = chunk("MTrk", bytes({0x00, 0xFF, 0x2F, 0x00}));
     std::string many;
@@ -476,7 +476,7 @@ TEST(recorder_edits) {
     CHECK_EQ(saved.beats, 7);
     // Too many notes: refused.
     std::string add = "{\"add\":[";
-    for (int i = 0; i < 1024; i++) add += std::string(i ? "," : "") + "{\"t\":0,\"d\":1,\"n\":1}";
+    for (size_t i = 0; i < photophonique::kMaxNotes; i++) add += std::string(i ? "," : "") + "{\"t\":0,\"d\":1,\"n\":1}";
     CHECK(r.call("/recorder/edit", add + "]}") != "ok");
     // Not while recording.
     r.call("/recorder/record");
@@ -600,7 +600,7 @@ TEST(recorder_persists_its_choice) {
 TEST(recorder_fills_up) {
     RecRig r;
     r.call("/recorder/record");
-    for (int i = 0; i < 1100; i++) {
+    for (size_t i = 0; i < photophonique::kMaxNotes + 76; i++) {
         r.midi.input(0x90, 60, 100);
         r.tick(1);
         r.midi.input(0x80, 60, 0);

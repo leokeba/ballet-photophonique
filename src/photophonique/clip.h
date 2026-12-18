@@ -45,7 +45,7 @@ struct Clip {
 };
 
 // Limits (docs/DESIGN.md section 5.6).
-constexpr size_t kMaxNotes = 1024;
+constexpr size_t kMaxNotes = 1536;
 constexpr size_t kMaxBends = 1024;
 constexpr size_t kMaxCcs = 1024;  // controller points, all controllers together
 constexpr size_t kMaxFile = 65536;          // bytes of a .mid
