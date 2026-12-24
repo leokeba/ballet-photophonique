@@ -1,32 +1,11 @@
+# Read after TesserKIT's cmake/app.defaults, the settings its applications
+# share (CMakeLists.txt).
+
 # TesserKIT's partition table with a filesystem: two OTA slots, LittleFS for
 # Files (stored backups), a core dump. NVS where the table without one has it.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../TesserKIT/partitions/tesserkit_4mb_files.csv"
-# A new image rolls back unless it confirms itself (/sys/firmware).
-CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-# Crashes leave a core dump, downloadable at /sys/coredump.
-CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
-# WebSocket for the interface's subscriptions.
-CONFIG_HTTPD_WS_SUPPORT=y
-CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
-# HTTP (7 connections), DNS, downloads.
-CONFIG_LWIP_MAX_SOCKETS=16
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
-# The access point is open or WPA2 (Network's fallback): its WPA3 (SAE) and
-# Enhanced Open (OWE) are never used, about 7.6 KB of flash (TesserKIT's full
-# example does the same). The station still joins WPA3 networks.
-CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT=n
-CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_SOFTAP=n
-# Size over debuggability, as shipped firmware is built.
-CONFIG_COMPILER_OPTIMIZATION_SIZE=y
-# A failed assertion still aborts, without its file, line and expression on
-# the console (the core dump keeps the address): about 59 KB of flash, as in
-# TesserKIT's full example (Leo, 2026-12-03, DESIGN 12).
-CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
-# The console's UART also carries the API (the launcher's USB way): the
-# launcher skips log lines, but one written in the middle of a reply breaks it.
-CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 # Ethernet with no DHCP server (a cable straight to a computer): a link-local
 # address (169.254/16) after two unanswered requests (TesserKIT DESIGN 5.2).
 CONFIG_LWIP_AUTOIP=y

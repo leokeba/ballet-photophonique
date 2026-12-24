@@ -17,5 +17,10 @@ foreach(dep TesserAPI TesserUI TesserKIT NowTP)
     endif()
     list(APPEND EXTRA_COMPONENT_DIRS "${${DEP}_PATH}")
 endforeach()
+# TesserKIT's shared settings, then this firmware's own, which win. They
+# apply to a new sdkconfig only.
+set(SDKCONFIG_DEFAULTS "${TESSERKIT_PATH}/cmake/app.defaults;${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+include("${TESSERKIT_PATH}/cmake/lto.cmake")
 project(ballet_photophonique)
+tesserkit_lto()  # link-time optimisation of TesserKIT, TesserAPI and NowTP

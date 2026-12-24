@@ -4,7 +4,7 @@
 # One owner/repo@sha per line, TesserKIT's own deps.lock for the ones it
 # shares. Update it with scripts/pin.sh, after the siblings' commits are
 # pushed, and commit it with the change that needs them.
-leokeba/TesserAPI@6f0ec38e8f4be41fafcc2d80054121588d292f53
-leokeba/TesserUI@9346577508653f5d52934b85dcf26e8ba75a336b
-leokeba/NowTP@1a8f19a6d8899eead2025e544a3cf8608e326f2a
-leokeba/TesserKIT@f33623680fd259b7a8b6d4618be01fd12515972d
+leokeba/TesserAPI@2864292afbc103bfa3757f9a85f0090d74ea6dab
+leokeba/TesserUI@3771b34ee4f14c0ee415af54f496b62e1cc2f530
+leokeba/NowTP@acd7f0f483e2611fe99bddb73c10d855367c5ce5
+leokeba/TesserKIT@f0d42b24b3b0343e452ec37ad14a9eb71c20eab2
