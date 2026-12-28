@@ -32,30 +32,62 @@ private:
     size_t at_ = 0;
 };
 
-// An upload collected in memory, then stored (outside the API lock until
-// then, as file transfers run). Its announced size is taken at once: grown
-// by doubling, the buffer would need half as much again, in one block.
+// A download from the file, for one too long for the memory.
+class BytesSource : public tesser::FileSource {
+public:
+    explicit BytesSource(std::unique_ptr<smf::Bytes> file) : file_(std::move(file)) {}
+    int64_t size() const override { return file_->size(); }
+    int read(uint8_t* buf, size_t cap) override {
+        if (at_ >= file_->size()) return 0;
+        size_t n = file_->read(at_, buf, cap);
+        at_ += static_cast<uint32_t>(n);
+        return n ? static_cast<int>(n) : -1;
+    }
+
+private:
+    std::unique_ptr<smf::Bytes> file_;
+    uint32_t at_ = 0;
+};
+
+// An upload, written beside the recordings and checked there, without the
+// API lock, before it is one.
 class ClipSink : public tesser::FileSink {
 public:
-    ClipSink(Recorder& r, std::string name, uint64_t size) : recorder_(r), name_(std::move(name)) {
-        if (size <= kMaxFile) data_.reserve(static_cast<size_t>(size));
-    }
+    ClipSink(Recorder& r, std::string name, std::unique_ptr<ClipUpload> file)
+        : recorder_(r), name_(std::move(name)), file_(std::move(file)) {}
     Check write(const uint8_t* data, size_t len) override {
-        if (data_.size() + len > kMaxFile) return Check::fail(Status::TooLarge, "at most 64 KB");
-        data_.append(reinterpret_cast<const char*>(data), len);
-        return Check::ok();
+        size_ += len;
+        if (size_ > kMaxPlayedFile) return Check::fail(Status::TooLarge, "at most 256 KB");
+        return file_->write(data, len);
     }
     Check finish(tesser::JsonWriter& reply) override {
         (void)reply;
+        smf::Info info;
+        {
+            std::unique_ptr<smf::Bytes> written = file_->finish();
+            if (!written) return Check::fail(Status::Internal, "the file couldn't be written");
+            if (const char* why = smf::check(*written, info)) return Check::fail(Status::InvalidValue, why);
+        }
         tesser::Lock lock(recorder_.api());
-        return recorder_.store(name_, data_);
+        return recorder_.store(name_, *file_, info);
     }
 
 private:
     Recorder& recorder_;
     std::string name_;
-    std::string data_;
+    std::unique_ptr<ClipUpload> file_;
+    size_t size_ = 0;
 };
+
+std::unique_ptr<tesser::FileSink> sink(Recorder& r, const std::string& name, FileRequest& req) {
+    Check why = Check::ok();
+    std::unique_ptr<ClipUpload> file = r.upload(name, req.size, why);
+    if (!file) {
+        req.refuse(why.status, why.message);
+        return nullptr;
+    }
+    return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name, std::move(file)));
+}
 
 // "Take 1.mid" → "Take 1".
 std::string withoutExtension(const std::string& filename) {
@@ -108,6 +140,10 @@ void describe(Object& o, Recorder& r) {
     r.nodes.beats = &o.value("beats", [&r] { return r.clip().beats; }, [&r](uint8_t b) { return r.setBeats(b); })
                          .range(1, 16)
                          .label("Beats per bar");
+    r.nodes.playOnly = &o.value("playOnly", [&r] { return r.playOnly(); })
+                            .doc("Too long for the controller's memory: it plays from its file, and is edited on a "
+                                 "computer. Its notes, bends and ccs aren't listed");
+    r.nodes.contents = &o.value("contents", [&r] { return r.contents(); }).doc("What the recording holds");
     r.nodes.notes = &o.list("notes", r.clip_.notes,
                             [](Object& e, Note& n) {
                                 e.value("id", n.id);
@@ -152,10 +188,20 @@ void describe(Object& o, Recorder& r) {
         &o.list("recordings", r.entries_,
                 [&r](Object& e, ClipEntry& c) {
                     std::string name = c.name;  // by value: the element is temporary
+                    const bool whole = c.size <= kMaxFile;
                     e.value("name", c.name);
                     e.value("size", c.size).unit("B");
                     e.file("content")
-                        .download([&r, name](FileRequest& req) -> std::unique_ptr<tesser::FileSource> {
+                        .download([&r, name, whole](FileRequest& req) -> std::unique_ptr<tesser::FileSource> {
+                            if (!whole) {
+                                std::unique_ptr<smf::Bytes> file = r.open(name);
+                                if (!file) {
+                                    req.refuse(Status::NotFound, "no such recording");
+                                    return nullptr;
+                                }
+                                req.filename = name + ".mid";
+                                return std::unique_ptr<tesser::FileSource>(new BytesSource(std::move(file)));
+                            }
                             std::string data = r.file(name);
                             if (data.empty()) {
                                 req.refuse(Status::NotFound, "no such recording");
@@ -164,10 +210,8 @@ void describe(Object& o, Recorder& r) {
                             req.filename = name + ".mid";
                             return std::unique_ptr<tesser::FileSource>(new StringSource(std::move(data)));
                         })
-                        .upload([&r, name](FileRequest& req) {
-                            return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name, req.size));
-                        })
-                        .maxSize(kMaxFile)
+                        .upload([&r, name](FileRequest& req) { return sink(r, name, req); })
+                        .maxSize(kMaxPlayedFile)
                         .contentType("audio/midi")
                         .accept(".mid,.midi")
                         .label("Standard MIDI file")
@@ -192,12 +236,13 @@ void describe(Object& o, Recorder& r) {
                 req.refuse(c.status, req.filename.empty() ? "the file has no name" : c.message);
                 return nullptr;
             }
-            return std::unique_ptr<tesser::FileSink>(new ClipSink(r, name, req.size));
+            return sink(r, name, req);
         })
-        .maxSize(kMaxFile)
+        .maxSize(kMaxPlayedFile)
         .accept(".mid,.midi")
         .label("Upload a recording")
-        .doc("A Standard MIDI file, named after its file; one of the same name is replaced");
+        .doc("A Standard MIDI file, named after its file; one of the same name is replaced. One too long to edit "
+             "here (1536 notes, 1024 controller points) plays from its file");
 }
 
 }  // namespace photophonique

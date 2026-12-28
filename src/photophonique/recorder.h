@@ -4,11 +4,13 @@
 // /midi/send is recorded into the current recording, which replays through
 // Midi on the player's clock, looped or not, with overdub, and is edited by
 // note and bend point ids. Recordings are Standard MIDI files (smf.h) in
-// ClipFiles. Everything runs under the API lock: the tree's handlers, and
+// ClipFiles; one too long for the memory plays from its file, and isn't
+// edited here. Everything runs under the API lock: the tree's handlers, and
 // poll() from the player's task (platform/esp/player_esp.cpp).
 
 #include <stdint.h>
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +19,7 @@
 
 #include "photophonique/clip.h"
 #include "photophonique/midi.h"
+#include "photophonique/smf.h"
 #include "tesser/api.h"
 #include "tesser/status.h"
 
@@ -25,6 +28,18 @@ namespace photophonique {
 struct ClipEntry {
     std::string name;
     uint32_t size = 0;  // bytes
+};
+
+// A file on its way in, forgotten unless it is kept.
+class ClipUpload {
+public:
+    virtual ~ClipUpload() = default;
+    virtual tesser::Check write(const uint8_t* data, size_t len) = 0;
+    // It is whole: to read back and check, null if it couldn't be written.
+    // Closed before keep().
+    virtual std::unique_ptr<smf::Bytes> finish() = 0;
+    // In place of the recording's file.
+    virtual bool keep() = 0;
 };
 
 // The recordings' files, by name (without ".mid"): recordings/<name>.mid in
@@ -37,6 +52,12 @@ public:
     virtual bool write(const std::string& name, std::string_view data) = 0;
     virtual bool remove(const std::string& name) = 0;
     virtual bool rename(const std::string& from, const std::string& to) = 0;
+    // The file to read a piece at a time, null if there is none. While it is
+    // open, it can't be renamed, replaced or removed.
+    virtual std::unique_ptr<smf::Bytes> open(const std::string& name) = 0;
+    // A file of `size` bytes about to come for `name`, beside the one there
+    // is. Null, and why: no room.
+    virtual std::unique_ptr<ClipUpload> upload(const std::string& name, uint64_t size, tesser::Check& why) = 0;
 };
 
 // The player's time, and its wake-ups.
@@ -144,24 +165,40 @@ public:
     tesser::Check create(const std::string& name);
     tesser::Check rename(const std::string& from, const std::string& to);
     tesser::Check remove(const std::string& name);
-    // An uploaded file, checked before it replaces anything.
-    tesser::Check store(const std::string& name, std::string_view data);
+    // A file coming in for `name`, null and why if it can't. From any task:
+    // written and checked (smf::check()) without the API lock, then stored
+    // under it, in place of the recording of that name.
+    std::unique_ptr<ClipUpload> upload(const std::string& name, uint64_t size, tesser::Check& why);
+    tesser::Check store(const std::string& name, ClipUpload& upload, const smf::Info& info);
     // A file to download, the current recording saved first; "" if none.
     std::string file(const std::string& name);
+    // One too long for that (more than kMaxFile), a piece at a time.
+    std::unique_ptr<smf::Bytes> open(const std::string& name) { return files_.open(name); }
     const std::vector<ClipEntry>& entries() const { return entries_; }
 
     const Clip& clip() const { return clip_; }
     State state() const { return state_; }
     // Raised when what replay plays changes.
     uint32_t revision() const { return revision_; }
-    // What replay plays, brought up to date: only while stopped.
+    // The current recording is too long for the memory: played from its
+    // file, not edited.
+    bool playOnly() const { return file_ != nullptr; }
+    // What it holds, in words.
+    std::string contents() const;
+    // What replay plays, brought up to date: only while stopped, and of a
+    // recording in memory.
     const std::vector<ReplayEvent>& events() {
         if (eventsDirty_) rebuild();
         return events_;
     }
+    // The same of any recording, from its start: only while stopped, and
+    // until revision() changes. Null without a recording.
+    std::unique_ptr<ReplayReader> reader();
+    uint64_t timeUs() { return clock_.nowUs(); }
     // Their memory back, until they are next played or asked for.
     void forgetEvents() {
         if (replaying_) return;
+        stream_.reset();
         std::vector<ReplayEvent>().swap(events_);
         eventsDirty_ = true;
     }
@@ -184,6 +221,8 @@ public:
         tesser::Node* bends = nullptr;
         tesser::Node* ccs = nullptr;
         tesser::Node* entries = nullptr;
+        tesser::Node* playOnly = nullptr;
+        tesser::Node* contents = nullptr;
         tesser::EventNode* full = nullptr;
     };
     Nodes nodes;
@@ -201,6 +240,9 @@ private:
     void startPass(uint64_t nowUs);
     uint64_t playDue(uint64_t nowUs);
     void rebuild();
+    void rewind();      // to the start of a pass
+    bool upcoming();    // events_[next_] is the next event, if there is one
+    void readAhead();
     void releaseHeld();
     void closeNote(uint8_t n, uint32_t t);
     void closeOpen(uint32_t t);
@@ -211,8 +253,11 @@ private:
     void full();
     void finishTake(uint32_t at);
     void dropTake();
-    tesser::Check load(const std::string& name);
+    tesser::Check load(const std::string& name, const smf::Info* known = nullptr);
     void adopt(Clip&& c);  // ids given
+    void adopt(std::unique_ptr<smf::Bytes> file, const smf::Info& info);
+    void none();       // no recording
+    void closeFile();  // its file can be renamed, replaced, removed
     void save();
     // Under the lock: copies the current recording into `job` when it has
     // edits to save and isn't being recorded. False when there's nothing to
@@ -256,6 +301,16 @@ private:
     ReplaySync* sync_ = nullptr;
     uint32_t revision_ = 0;
 
+    // Played from its file: what readers share, so that closing it is
+    // closing it for them all.
+    class SharedFile;
+    static constexpr size_t kReadAhead = 64;  // events
+    std::shared_ptr<SharedFile> file_;
+    smf::Info info_;
+    std::unique_ptr<smf::Stream> stream_;
+    bool cutSaid_ = false;  // that the file couldn't be read to its end
+
+    // All of them, or the next ones when they are read from the file.
     std::vector<ReplayEvent> events_;
     size_t next_ = 0;
     int64_t playedTo_ = -1;  // ms of this pass whose events were played

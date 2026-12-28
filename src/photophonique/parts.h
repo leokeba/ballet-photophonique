@@ -39,16 +39,19 @@ public:
 // by playing the recording through a Midi of its own.
 class PartRenderer final : private RemoteOutputs {
 public:
-    // With `midi`'s maps, bend and mappings as they are now.
-    PartRenderer(const Midi& midi, int slot);
+    // With `midi`'s maps, bend and mappings as they are now, of the
+    // recording `events` reads.
+    PartRenderer(const Midi& midi, int slot, std::unique_ptr<ReplayReader> events);
     ~PartRenderer();
     // From the start of the recording again.
     void restart();
     // Appends the lines of at least `events` more events (those of one
     // millisecond together) to `out`. False once the part is whole.
-    bool more(const std::vector<ReplayEvent>& list, uint32_t length, size_t events, std::string& out);
+    bool more(uint32_t length, size_t events, std::string& out);
     // Nothing in the recording is for this slot, as far as it was rendered.
     bool empty() const { return empty_; }
+    // The recording's file couldn't be read: the part isn't whole.
+    bool failed() const { return events_->failed(); }
 
 private:
     struct Out {
@@ -63,12 +66,14 @@ private:
     void line(std::string_view path, std::string_view json);
 
     const int slot_;
+    std::unique_ptr<ReplayReader> events_;
+    ReplayEvent next_{};
+    bool ahead_ = false;  // next_ is still to play
     Outputs none_{nullptr, 0};
     std::unique_ptr<Midi> midi_;
     uint8_t held_[128] = {};
     Out now_[kMaxOutputs], sent_[kMaxOutputs];  // as played, and as the part has it
     Names names_;
-    size_t next_ = 0;
     uint32_t t_ = 0;
     bool done_ = false;
     bool empty_ = true;
@@ -94,6 +99,9 @@ public:
     static constexpr int64_t kTogetherUs = 20000;
     // Events rendered at a time under the API lock.
     static constexpr size_t kSlice = 16;
+    // Measuring goes on for this long in each tick, at most so many events.
+    static constexpr uint32_t kMeasureUs = 4000;
+    static constexpr size_t kMeasureEvents = 512;
 
     // `midi`, `ensemble` and `recorder` are tied together by it: before the
     // tree is described.

@@ -188,9 +188,9 @@ constexpr const char* kTune = R"({"add": [{"t": 0, "d": 400, "n": 60, "v": 127},
     {"t": 500, "d": 300, "n": 64}, {"t": 700, "d": 200, "n": 60, "v": 64}]})";
 
 std::string render(PartsRig& r, int slot, size_t slice = 16) {
-    PartRenderer p(r.midi, slot);
+    PartRenderer p(r.midi, slot, r.rec.reader());
     std::string text;
-    while (p.more(r.rec.events(), r.rec.clip().length, slice, text)) {}
+    while (p.more(r.rec.clip().length, slice, text)) {}
     return text;
 }
 
@@ -207,9 +207,9 @@ TEST(parts_render_what_a_slot_plays) {
              "1000 /part {}\n");
     CHECK_EQ(render(r, 1, 1), render(r, 1));
     // The master's own notes are in no part; a slot without any has none.
-    PartRenderer none(r.midi, 5);
+    PartRenderer none(r.midi, 5, r.rec.reader());
     std::string text;
-    while (none.more(r.rec.events(), 1000, 16, text)) {}
+    while (none.more(1000, 16, text)) {}
     CHECK(none.empty());
     CHECK_EQ(text, "1000 /part {}\n");
 }

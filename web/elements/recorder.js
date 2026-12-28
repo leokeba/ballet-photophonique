@@ -1,6 +1,6 @@
 // <x-recorder>: the recorder (docs/DESIGN.md sections 5.6 and 7). It draws
 // /recorder, {state, position, recording, loop, overdub, length, bpm, beats,
-// notes[], bends[], ccs[], recordings[]}, as:
+// notes[], bends[], ccs[], recordings[], playOnly, contents}, as:
 //
 // - a transport: the recording to work on, New, Rename, Delete; Record,
 //   Play, Stop, Loop, Overdub; the position, run on the browser's clock
@@ -283,7 +283,8 @@ class Recorder extends HTMLElement {
         <svg class="keys" width="${KEYS}"></svg>
         <div class="scroll"><svg class="main"></svg></div>
       </div>
-      <div class="hint">Double-click for a note or a point, drag to move, a note's right edge to resize; Delete removes, arrows move, Shift-click or drag to select. Under the notes, a lane for the bend and for each controller, in its mapping's terms: × hides one, Add lane shows another.</div>`;
+      <div class="empty long" hidden></div>
+      <div class="hint edits">Double-click for a note or a point, drag to move, a note's right edge to resize; Delete removes, arrows move, Shift-click or drag to select. Under the notes, a lane for the bend and for each controller, in its mapping's terms: × hides one, Add lane shows another.</div>`;
     const $ = (s) => this.shadowRoot.querySelector(s);
     this.$ = $;
     const grid = $('.grid');
@@ -646,7 +647,7 @@ class Recorder extends HTMLElement {
   // Edits: applied here at once, then sent in pieces under the request limit
   // (ids are stable, so the pieces needn't arrive together).
   async #edit(edit, snapshot = true) {
-    if (!this.tesser || this.#disabled) return;
+    if (!this.tesser || this.#disabled || this.#value.playOnly) return;
     if (snapshot) this.#remember();
     this.#applyLocally(edit);
     this.#paint();
@@ -847,7 +848,7 @@ class Recorder extends HTMLElement {
   // Pointer gestures.
 
   #down(e) {
-    if (this.#disabled || e.button !== 0) return;
+    if (this.#disabled || this.#value.playOnly || e.button !== 0) return;
     e.preventDefault(); // no text selected by a drag
     this.$('.roll').focus({ preventScroll: true });
     const { x, y } = this.#point(e);
@@ -1078,7 +1079,15 @@ class Recorder extends HTMLElement {
     const has = !!v.recording;
     for (const s of ['.clip', '.new', '.rec', '.stop', '.loop', '.overdub', '.all']) $(s).disabled = off;
     for (const s of ['.rename', '.delete', '.play']) $(s).disabled = off || !has || recording;
-    for (const s of ['.bpm', '.beats', '.vel', '.quantize', '.undo']) $(s).disabled = off || !has || recording;
+    // Too long for the controller's memory: it plays from its file, and its
+    // notes aren't here to show.
+    const long = !!v.playOnly;
+    for (const s of ['.bpm', '.beats', '.vel', '.quantize', '.undo']) $(s).disabled = off || !has || recording || long;
+    $('.long').hidden = !long;
+    $('.hint.edits').hidden = long;
+    if (long) {
+      $('.long').textContent = `${v.contents}: too long to show or change here. It plays from its file; change it on a computer and upload it again.`;
+    }
     $('.quantize').disabled ||= !this.#grid;
     $('.undo').disabled ||= !this.#undo.length;
     const rec = $('.rec');
@@ -1111,7 +1120,7 @@ class Recorder extends HTMLElement {
       for (const [val, text] of lanes) select.append(new Option(text, val));
     }
     select.value = '';
-    select.disabled = off || !has;
+    select.disabled = off || !has || long;
     // The selected points' value, in their lane's terms.
     const sel = this.#selectedPoints();
     const val = $('.val');

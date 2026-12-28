@@ -37,17 +37,55 @@ struct FakeFiles : photophonique::ClipFiles {
         return true;
     }
     bool write(const std::string& name, std::string_view data) override {
+        if (open_[name]) return false;
         files[name] = std::string(data);
         writes++;
         return true;
     }
-    bool remove(const std::string& name) override { return files.erase(name) > 0; }
+    bool remove(const std::string& name) override { return !open_[name] && files.erase(name) > 0; }
     bool rename(const std::string& from, const std::string& to) override {
         auto it = files.find(from);
-        if (it == files.end()) return false;
+        if (it == files.end() || open_[from]) return false;
         files[to] = it->second;
         files.erase(from);
         return true;
+    }
+    struct Upload : photophonique::ClipUpload {
+        FakeFiles& to;
+        std::string name, data;
+        Upload(FakeFiles& f, std::string n) : to(f), name(std::move(n)) {}
+        tesser::Check write(const uint8_t* d, size_t len) override {
+            data.append(reinterpret_cast<const char*>(d), len);
+            return tesser::Check::ok();
+        }
+        std::unique_ptr<photophonique::smf::Bytes> finish() override {
+            return std::unique_ptr<photophonique::smf::Bytes>(new Open(to, "", data));
+        }
+        bool keep() override { return to.write(name, data); }
+    };
+    // Read as LittleFS would: not removed, renamed nor replaced meanwhile.
+    struct Open : photophonique::smf::Bytes {
+        FakeFiles& of;
+        std::string name, data;
+        Open(FakeFiles& f, std::string n, std::string d) : of(f), name(std::move(n)), data(std::move(d)) { of.open_[name]++; }
+        ~Open() override { of.open_[name]--; }
+        uint32_t size() const override { return static_cast<uint32_t>(data.size()); }
+        size_t read(uint32_t at, uint8_t* buf, size_t n) override {
+            if (at >= of.unreadableFrom || at >= data.size()) return 0;
+            n = std::min(n, data.size() - at);
+            memcpy(buf, data.data() + at, n);
+            return n;
+        }
+    };
+    std::map<std::string, int> open_;
+    uint32_t unreadableFrom = UINT32_MAX;
+    std::unique_ptr<photophonique::smf::Bytes> open(const std::string& name) override {
+        auto it = files.find(name);
+        if (it == files.end()) return nullptr;
+        return std::unique_ptr<photophonique::smf::Bytes>(new Open(*this, name, it->second));
+    }
+    std::unique_ptr<photophonique::ClipUpload> upload(const std::string& name, uint64_t, tesser::Check&) override {
+        return std::unique_ptr<photophonique::ClipUpload>(new Upload(*this, name));
     }
 };
 
@@ -70,6 +108,19 @@ struct RecRig : MidiRig {
         }
         clock.us = end;
         rec.poll();
+    }
+    // A file uploaded, as the tree's upload does it.
+    tesser::Check store(const std::string& name, const std::string& data) {
+        tesser::Check why = tesser::Check::ok();
+        std::unique_ptr<photophonique::ClipUpload> up = rec.upload(name, data.size(), why);
+        if (!up) return why;
+        up->write(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+        smf::Info info;
+        {
+            std::unique_ptr<smf::Bytes> file = up->finish();
+            if (const char* no = smf::check(*file, info)) return tesser::Check::fail(tesser::Status::InvalidValue, no);
+        }
+        return rec.store(name, *up, info);
     }
     void tick(uint32_t ms) { clock.us += ms * 1000ull; }  // time passes, the player asleep
     std::string call(std::string_view path, std::string_view body = "null") {
@@ -558,11 +609,11 @@ TEST(recorder_recordings_through_the_tree) {
     CHECK_EQ(r.get("/recorder/recording").body, "\"C\"");
     // An upload replaces the current recording, once checked.
     Clip c = sampleClip();
-    CHECK(r.rec.store("C", "nonsense") .status != tesser::Status::Ok);
+    CHECK(r.store("C", "nonsense") .status != tesser::Status::Ok);
     CHECK_EQ(r.rec.clip().notes.size(), 0u);
-    CHECK(r.rec.store("C", smf::write(c)).isOk());
+    CHECK(r.store("C", smf::write(c)).isOk());
     CHECK_EQ(r.rec.clip().notes.size(), 3u);
-    CHECK(r.rec.store("New one", smf::write(c)).isOk());
+    CHECK(r.store("New one", smf::write(c)).isOk());
     CHECK_EQ(r.files.files.size(), 3u);
     // Cues: in the list's order (C, New one, Z).
     CHECK_EQ(r.call("/recorder/cue", "2"), "ok");
@@ -645,7 +696,7 @@ TEST(recorder_saves_outside_the_lock) {
     // can't bring back a removed or renamed file.
     CHECK(r.rec.rename("x", "y").status == tesser::Status::Busy);
     CHECK(r.rec.remove("x").status == tesser::Status::Busy);
-    CHECK(r.rec.store("x", smf::write(Clip())).status == tesser::Status::Busy);
+    CHECK(r.store("x", smf::write(Clip())).status == tesser::Status::Busy);
     // An edit made meanwhile is saved after the write, not lost.
     CHECK_EQ(r.call("/recorder/edit", R"({"addCcs": [{"t": 2, "c": 2, "v": 9}]})"), "ok");
     CHECK(r.rec.writeSave(job));

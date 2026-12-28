@@ -13,12 +13,46 @@ namespace photophonique {
 
 namespace {
 
+tesser::Check tooLong() {
+    return tesser::Check::fail(tesser::Status::NotAllowed,
+                               "too long to change here: edit its file on a computer, and upload it again");
+}
+
 // Refused while the recording is being written outside the API lock.
 tesser::Check busy() {
     return tesser::Check::fail(tesser::Status::Busy, "the recording is being saved: try again");
 }
 
+// A recording's events, from the memory.
+class ListReader : public ReplayReader {
+public:
+    explicit ListReader(Recorder& r) : recorder_(r) {}
+    bool next(ReplayEvent& e) override {
+        const std::vector<ReplayEvent>& list = recorder_.events();
+        if (at_ >= list.size()) return false;
+        e = list[at_++];
+        return true;
+    }
+    void restart() override { at_ = 0; }
+
+private:
+    Recorder& recorder_;
+    size_t at_ = 0;
+};
+
 }  // namespace
+
+class Recorder::SharedFile : public smf::Bytes {
+public:
+    explicit SharedFile(std::unique_ptr<smf::Bytes> file) : file_(std::move(file)), size_(file_->size()) {}
+    uint32_t size() const override { return size_; }
+    size_t read(uint32_t at, uint8_t* buf, size_t n) override { return file_ ? file_->read(at, buf, n) : 0; }
+    void close() { file_.reset(); }
+
+private:
+    std::unique_ptr<smf::Bytes> file_;
+    uint32_t size_;
+};
 
 using tesser::Check;
 using tesser::Status;
@@ -44,7 +78,7 @@ void Recorder::begin() {
     refreshEntries();
     if (!name_.empty() && !load(name_).isOk()) {
         name_.clear();
-        clip_ = Clip();
+        none();
     }
     announce(nodes.recording);
     changedClip();
@@ -56,6 +90,7 @@ Check Recorder::record() {
     if (recording_()) return Check::ok();
     uint64_t now = clock_.nowUs();
     if (overdub && !name_.empty() && clip_.length > 0) {
+        if (playOnly()) return tooLong();
         // What it adds is in no node's part.
         if (sync_) sync_->leave();
         // Onto the current recording: from where it plays, else from its start.
@@ -79,8 +114,8 @@ Check Recorder::record() {
     previous_ = name_;
     name_ = takeName();
     take_ = true;
+    none();
     clip_ = std::move(c);
-    touched();
     for (auto& o : open_) o = 0;
     restartPass();
     fullSaid_ = false;
@@ -170,8 +205,7 @@ Check Recorder::choose(const std::string& name) {
     flush();
     if (name.empty()) {
         name_.clear();
-        clip_ = Clip();
-        touched();
+        none();
     } else {
         Check c = load(name);
         if (!c.isOk()) return c;
@@ -213,10 +247,40 @@ uint32_t Recorder::now() {
 
 void Recorder::startPass(uint64_t nowUs) {
     startUs_ = nowUs;
-    next_ = 0;
-    playedTo_ = -1;
+    rewind();
     eventsDirty_ = true;
     setPosition(0);
+}
+
+void Recorder::rewind() {
+    next_ = 0;
+    playedTo_ = -1;
+    if (!playOnly()) return;
+    events_.clear();
+    if (stream_) stream_->restart();
+}
+
+// From the file, a few events at a time: read ahead of when they are due.
+void Recorder::readAhead() {
+    if (!playOnly() || events_.size() - next_ > kReadAhead / 2) return;
+    if (!stream_) stream_.reset(new smf::Stream(file_, info_));
+    events_.erase(events_.begin(), events_.begin() + static_cast<std::ptrdiff_t>(next_));
+    next_ = 0;
+    events_.reserve(kReadAhead);
+    ReplayEvent e;
+    while (events_.size() < kReadAhead) {
+        if (!stream_->next(e)) {
+            if (stream_->failed() && !cutSaid_) tesser::logWarning("photophonique: \"%s\" can't be read any further", name_.c_str());
+            cutSaid_ = stream_->failed();
+            break;
+        }
+        events_.push_back(e);
+    }
+}
+
+bool Recorder::upcoming() {
+    if (next_ >= events_.size()) readAhead();
+    return next_ < events_.size();
 }
 
 uint64_t Recorder::poll(SaveJob* job) {
@@ -262,7 +326,7 @@ uint64_t Recorder::playDue(uint64_t now) {
             setPosition(static_cast<uint32_t>(std::max<int64_t>(pos, 1)));
         }
         int64_t limit = std::min<int64_t>(pos, clip_.length);
-        while (next_ < events_.size() && events_[next_].t <= limit) {
+        while (upcoming() && events_[next_].t <= limit) {
             if (sync_) sync_->replaying(true);
             replay(midi_, held_, events_[next_++]);
             if (sync_) sync_->replaying(false);
@@ -280,12 +344,12 @@ uint64_t Recorder::playDue(uint64_t now) {
         }
         startUs_ += clip_.length * 1000ull;
         if (sync_) sync_->passed(clip_.length);
-        next_ = 0;
-        playedTo_ = -1;
+        rewind();
         restartPass();
         if (eventsDirty_) rebuild();
         setPosition(0);
     }
+    readAhead();
     uint32_t t = next_ < events_.size() ? events_[next_].t : clip_.length;
     uint64_t due = startUs_ + t * 1000ull;
     return due > now ? due - now : 0;
@@ -293,6 +357,12 @@ uint64_t Recorder::playDue(uint64_t now) {
 
 void Recorder::rebuild() {
     events_.clear();
+    if (playOnly()) {
+        // Nothing changes it while it plays: from the start.
+        rewind();
+        eventsDirty_ = false;
+        return;
+    }
     // At most: the first bend, each note's on and off, each controller's
     // first value; reserved in one block rather than grown by doubling.
     events_.reserve(1 + 2 * clip_.notes.size() + clip_.bends.size() + 2 * clip_.ccs.size());
@@ -502,10 +572,9 @@ void Recorder::dropTake() {
     std::string previous = std::move(previous_);
     previous_.clear();
     name_.clear();
-    clip_ = Clip();
+    none();
     if (!previous.empty() && !load(previous).isOk()) previous.clear();
     name_ = previous;
-    touched();
     announce(nodes.recording);
     changedClip();
 }
@@ -515,6 +584,7 @@ void Recorder::dropTake() {
 Check Recorder::editable() const {
     if (recording_()) return Check::fail(Status::Busy, "recording");
     if (name_.empty()) return Check::fail(Status::NotAllowed, "no recording chosen");
+    if (playOnly()) return tooLong();
     return Check::ok();
 }
 
@@ -792,7 +862,19 @@ Check Recorder::rename(const std::string& from, const std::string& to) {
     if (exists(to)) return Check::fail(Status::InvalidValue, "a recording has that name");
     if (writing(from) || writing(to)) return busy();
     if (from == name_) flush();
-    if (!files_.rename(from, to)) return Check::fail(Status::Internal, "the file couldn't be renamed");
+    const bool open = from == name_ && playOnly();
+    if (open && state_ == State::Playing) return Check::fail(Status::Busy, "stop it first");
+    if (open) closeFile();
+    const bool renamed = files_.rename(from, to);
+    if (open) {
+        // The same file, open again.
+        std::unique_ptr<smf::Bytes> file = files_.open(renamed ? to : from);
+        if (file) {
+            const smf::Info info = info_;
+            adopt(std::move(file), info);
+        }
+    }
+    if (!renamed) return Check::fail(Status::Internal, "the file couldn't be renamed");
     if (from == name_ && !take_) {
         name_ = to;
         announce(nodes.recording);
@@ -807,8 +889,7 @@ Check Recorder::remove(const std::string& name) {
         stop();
         dirty_ = false;
         name_.clear();
-        clip_ = Clip();
-        touched();
+        none();
         setPosition(0);
         announce(nodes.recording);
         changedClip();
@@ -818,23 +899,32 @@ Check Recorder::remove(const std::string& name) {
     return ok ? Check::ok() : Check::fail(Status::NotFound, "no such recording");
 }
 
-Check Recorder::store(const std::string& name, std::string_view data) {
-    Check c = checkName(name);
-    if (!c.isOk()) return c;
+std::unique_ptr<ClipUpload> Recorder::upload(const std::string& name, uint64_t size, Check& why) {
+    why = checkName(name);
+    if (why.isOk() && size > kMaxPlayedFile) why = Check::fail(Status::TooLarge, "at most 256 KB");
+    return why.isOk() ? files_.upload(name, size, why) : nullptr;
+}
+
+Check Recorder::store(const std::string& name, ClipUpload& upload, const smf::Info& info) {
     if (writing(name)) return busy();
-    Clip clip;
-    if (const char* why = smf::read(data, clip)) return Check::fail(Status::InvalidValue, why);
-    bool current = name == name_ && !take_;
-    if (current) stop();
-    if (!files_.write(name, data)) return Check::fail(Status::Internal, "the file couldn't be written");
+    const bool current = name == name_ && !take_;
     if (current) {
-        dirty_ = false;
-        adopt(std::move(clip));
+        stop();
+        closeFile();
+    }
+    const bool kept = upload.keep();
+    if (current) {
+        if (kept) dirty_ = false;
+        // The new one, or the old one's file open again.
+        if (kept || playOnly()) {
+            Check c = load(name, kept ? &info : nullptr);
+            if (!c.isOk()) none();
+        }
         setPosition(0);
         changedClip();
     }
     refreshEntries();
-    return Check::ok();
+    return kept ? Check::ok() : Check::fail(Status::Internal, "the file couldn't be written");
 }
 
 std::string Recorder::file(const std::string& name) {
@@ -846,21 +936,70 @@ std::string Recorder::file(const std::string& name) {
 
 // Files and announcements.
 
-Check Recorder::load(const std::string& name) {
-    std::string data;
-    if (!files_.read(name, data)) return Check::fail(Status::NotFound, "no such recording");
+Check Recorder::load(const std::string& name, const smf::Info* known) {
+    std::unique_ptr<smf::Bytes> file = files_.open(name);
+    if (!file) return Check::fail(Status::NotFound, "no such recording");
+    smf::Info info;
+    if (!known) {
+        if (const char* why = smf::check(*file, info)) return Check::fail(Status::InvalidValue, why);
+        known = &info;
+    }
+    if (!smf::fits(file->size(), *known)) {
+        adopt(std::move(file), *known);
+        return Check::ok();
+    }
     Clip clip;
-    if (const char* why = smf::read(data, clip)) return Check::fail(Status::InvalidValue, why);
+    if (const char* why = smf::read(*file, clip)) return Check::fail(Status::InvalidValue, why);
     adopt(std::move(clip));
     return Check::ok();
 }
 
+void Recorder::none() {
+    closeFile();
+    file_.reset();
+    info_ = smf::Info();
+    clip_ = Clip();
+    touched();
+}
+
+void Recorder::closeFile() {
+    stream_.reset();
+    if (file_) file_->close();
+}
+
+void Recorder::adopt(std::unique_ptr<smf::Bytes> file, const smf::Info& info) {
+    none();
+    cutSaid_ = false;
+    file_ = std::make_shared<SharedFile>(std::move(file));
+    info_ = info;
+    clip_.length = info.length;
+    clip_.bpm = info.bpm;
+    clip_.beats = static_cast<uint8_t>(info.beats);
+    dirty_ = false;
+}
+
+std::unique_ptr<ReplayReader> Recorder::reader() {
+    if (name_.empty()) return nullptr;
+    if (playOnly()) return std::unique_ptr<ReplayReader>(new smf::Stream(file_, info_));
+    return std::unique_ptr<ReplayReader>(new ListReader(*this));
+}
+
+std::string Recorder::contents() const {
+    if (name_.empty()) return std::string();
+    const size_t notes = playOnly() ? info_.notes : clip_.notes.size();
+    const size_t bends = playOnly() ? info_.bends : clip_.bends.size();
+    const size_t ccs = playOnly() ? info_.ccs : clip_.ccs.size();
+    return std::to_string(notes) + (notes == 1 ? " note, " : " notes, ") + std::to_string(bends) +
+           (bends == 1 ? " bend point, " : " bend points, ") + std::to_string(ccs) +
+           (ccs == 1 ? " controller point" : " controller points");
+}
+
 void Recorder::adopt(Clip&& c) {
+    none();
     clip_ = std::move(c);
     for (Note& n : clip_.notes) n.id = nextId_++;
     for (BendPoint& b : clip_.bends) b.id = nextId_++;
     for (CcPoint& p : clip_.ccs) p.id = nextId_++;
-    touched();
     dirty_ = false;
 }
 
@@ -875,7 +1014,7 @@ bool Recorder::beginSave(SaveJob& job) {
         return false;
     }
     dirty_ = false;
-    if (name_.empty() || take_) return false;
+    if (name_.empty() || take_ || playOnly()) return false;
     if (job.canWait) {
         // No memory for the file now (it plays, a page is read): later,
         // rather than abort. The way malloc() says so.
@@ -952,6 +1091,8 @@ CcPoint* Recorder::findCc(uint32_t id) {
 }
 
 void Recorder::changedClip() {
+    announce(nodes.playOnly);
+    announce(nodes.contents);
     announce(nodes.notes);
     announce(nodes.bends);
     announce(nodes.ccs);

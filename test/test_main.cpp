@@ -8,5 +8,6 @@
 #include "recorder_cc_cases.h"
 #include "ensemble_cases.h"
 #include "parts_cases.h"
+#include "long_cases.h"
 
 int main(int argc, char** argv) { return check::run(argc > 1 ? argv[1] : nullptr) ? 1 : 0; }

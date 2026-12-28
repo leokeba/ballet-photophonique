@@ -51,11 +51,24 @@ struct ReplayEvent {
     uint8_t status, a, b;
 };
 
-// Limits (docs/DESIGN.md section 5.6).
+// Those events in order, from the start.
+class ReplayReader {
+public:
+    virtual ~ReplayReader() = default;
+    virtual bool next(ReplayEvent& e) = 0;  // false at the end
+    virtual void restart() = 0;
+    // They ended early: the file couldn't be read.
+    virtual bool failed() const { return false; }
+};
+
+// Limits (docs/DESIGN.md section 5.6): of what is held in memory, and
+// edited. A recording past one of them plays from its file.
 constexpr size_t kMaxNotes = 1536;
 constexpr size_t kMaxBends = 1024;
 constexpr size_t kMaxCcs = 1024;  // controller points, all controllers together
 constexpr size_t kMaxFile = 65536;          // bytes of a .mid
+constexpr size_t kMaxPlayedFile = 262144;   // of one played from its file
+constexpr uint32_t kMaxAtOnce = 1000;       // its events in one millisecond
 constexpr uint32_t kMaxLength = 14400000;  // 4 h, ms
 constexpr float kMinBpm = 20, kMaxBpm = 300;
 

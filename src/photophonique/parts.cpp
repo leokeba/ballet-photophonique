@@ -16,7 +16,8 @@ using tesser::Status;
 
 // Rendering.
 
-PartRenderer::PartRenderer(const Midi& midi, int slot) : slot_(slot), midi_(new Midi(none_)) {
+PartRenderer::PartRenderer(const Midi& midi, int slot, std::unique_ptr<ReplayReader> events)
+    : slot_(slot), events_(std::move(events)), midi_(new Midi(none_)) {
     memcpy(midi_->outputs, midi.outputs, sizeof(midi_->outputs));
     memcpy(midi_->frequencies, midi.frequencies, sizeof(midi_->frequencies));
     midi_->bendTarget = midi.bendTarget;
@@ -26,6 +27,7 @@ PartRenderer::PartRenderer(const Midi& midi, int slot) : slot_(slot), midi_(new 
         if (m.slot == slot && Controllers::partHas(m)) midi_->controllers.mappings.push_back(m);
     }
     midi_->remote(this);
+    ahead_ = events_->next(next_);
 }
 
 PartRenderer::~PartRenderer() = default;
@@ -43,7 +45,8 @@ void PartRenderer::restart() {
     midi_ = std::move(fresh);
     memset(held_, 0, sizeof(held_));
     for (int i = 0; i < kMaxOutputs; i++) now_[i] = sent_[i] = Out();
-    next_ = 0;
+    events_->restart();
+    ahead_ = events_->next(next_);
     t_ = 0;
     done_ = false;
     empty_ = true;
@@ -72,13 +75,13 @@ void PartRenderer::line(std::string_view path, std::string_view json) {
     empty_ = false;
 }
 
-bool PartRenderer::more(const std::vector<ReplayEvent>& list, uint32_t length, size_t events, std::string& out) {
+bool PartRenderer::more(uint32_t length, size_t events, std::string& out) {
     if (done_) return false;
     out_ = &out;
     size_t played = 0;
-    while (next_ < list.size() && played < events) {
-        t_ = list[next_].t;
-        for (; next_ < list.size() && list[next_].t == t_; next_++, played++) replay(*midi_, held_, list[next_]);
+    while (ahead_ && played < events) {
+        t_ = next_.t;
+        for (; ahead_ && next_.t == t_; ahead_ = events_->next(next_), played++) replay(*midi_, held_, next_);
         // Each output where this millisecond leaves it.
         for (int i = 0; i < kMaxOutputs; i++) {
             Out& o = now_[i];
@@ -107,7 +110,7 @@ bool PartRenderer::more(const std::vector<ReplayEvent>& list, uint32_t length, s
             was = o;
         }
     }
-    if (next_ >= list.size()) {
+    if (!ahead_) {
         // Its length is its last line's time: one that changes nothing.
         bool nothing = empty_;
         t_ = length;
@@ -227,7 +230,11 @@ void Parts::prepare(uint32_t nowMs) {
         jobSlot_ = i;
         jobId_++;
         jobRevision_ = revision_;
-        renderer_.reset(new PartRenderer(midi_, i));
+        {
+            std::unique_ptr<ReplayReader> events = recorder_.reader();
+            if (!events) return endJob(State::Nothing);
+            renderer_.reset(new PartRenderer(midi_, i, std::move(events)));
+        }
         text_.clear();
         size_ = 0;
         crc_ = 0;
@@ -236,11 +243,16 @@ void Parts::prepare(uint32_t nowMs) {
 }
 
 void Parts::measure() {
-    text_.clear();
-    bool more = renderer_->more(recorder_.events(), recorder_.clip().length, kSlice, text_);
-    size_ += text_.size();
-    crc_ = tesser::detail::crc32(reinterpret_cast<const uint8_t*>(text_.data()), text_.size(), crc_);
-    if (more) return;
+    const uint64_t from = recorder_.timeUs();
+    bool more = true;
+    for (size_t events = 0; more; events += kSlice) {
+        if (events >= kMeasureEvents || recorder_.timeUs() - from >= kMeasureUs) return;
+        text_.clear();
+        more = renderer_->more(recorder_.clip().length, kSlice, text_);
+        size_ += text_.size();
+        crc_ = tesser::detail::crc32(reinterpret_cast<const uint8_t*>(text_.data()), text_.size(), crc_);
+    }
+    if (renderer_->failed()) return endJob(State::Failed, "the recording's file couldn't be read");
     if (renderer_->empty()) return endJob(State::Nothing);
     ask();
 }
@@ -304,7 +316,8 @@ int Parts::read(uint32_t job, uint64_t offset, uint8_t* buf, size_t cap) {
             return static_cast<int>(n);
         }
         if (whole_) return 0;  // past the end
-        whole_ = !renderer_->more(recorder_.events(), recorder_.clip().length, kSlice, text_);
+        if (renderer_->failed()) return 0;
+        whole_ = !renderer_->more(recorder_.clip().length, kSlice, text_);
     }
 }
 
@@ -318,6 +331,9 @@ void Parts::uploaded(uint32_t job, Status status, std::string why) {
         case Status::Timeout:
         case Status::NotAllowed:  // it plays
             return endJob(State::Waiting);
+        case Status::TooLarge:
+            why += ": its part takes " + std::to_string((size_ + 1023) / 1024) + " KB";
+            return endJob(State::Failed, std::move(why));
         default:
             return endJob(State::Failed, std::move(why));
     }

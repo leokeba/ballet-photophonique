@@ -59,6 +59,35 @@ struct MemoryFiles : ClipFiles {
         files.erase(it);
         return true;
     }
+    struct Text : smf::Bytes {
+        std::string data;
+        explicit Text(std::string d) : data(std::move(d)) {}
+        uint32_t size() const override { return static_cast<uint32_t>(data.size()); }
+        size_t read(uint32_t at, uint8_t* buf, size_t n) override {
+            if (at >= data.size()) return 0;
+            n = std::min(n, data.size() - at);
+            memcpy(buf, data.data() + at, n);
+            return n;
+        }
+    };
+    struct Upload : ClipUpload {
+        MemoryFiles& to;
+        std::string name, data;
+        Upload(MemoryFiles& f, std::string n) : to(f), name(std::move(n)) {}
+        tesser::Check write(const uint8_t* d, size_t len) override {
+            data.append(reinterpret_cast<const char*>(d), len);
+            return tesser::Check::ok();
+        }
+        std::unique_ptr<smf::Bytes> finish() override { return std::unique_ptr<smf::Bytes>(new Text(data)); }
+        bool keep() override { return to.write(name, data); }
+    };
+    std::unique_ptr<smf::Bytes> open(const std::string& name) override {
+        auto it = files.find(name);
+        return it == files.end() ? nullptr : std::unique_ptr<smf::Bytes>(new Text(it->second));
+    }
+    std::unique_ptr<ClipUpload> upload(const std::string& name, uint64_t, tesser::Check&) override {
+        return std::unique_ptr<ClipUpload>(new Upload(*this, name));
+    }
 };
 
 uint64_t nowUs() {
