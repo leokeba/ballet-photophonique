@@ -243,7 +243,7 @@ How the ensemble's controllers play together (Leo, 2026-11-12; NowTP, Ethernet U
 1. **Measure** on Ethernet, Wi-Fi and NowTP: two controllers (board 2 and the board at 48:9d:31:c5:ce:48), the master replaying a take on its outputs and the node's, each node noting when it applied each write in NowTP's network time (a scope on one output of each when there is one). Says whether 1 is enough on a cable, and what `L` each link needs.
 2. **The clock** over UDP beside NowTP's: done, used here since 2026-12-28.
 3. **Timed writes:** done in the libraries; mode 2 here *(planned)*.
-4. **Timelines:** done; mode 3 here since 2026-12-28, in ballet-motophonique *(planned: its firmware has no timeline yet, so its slots say so and play as played)*.
+4. **Timelines:** done; mode 3 here since 2026-12-28, in ballet-motophonique too (its df98155, its DESIGN §5.5); one on an older release says it has no timeline and plays as played.
 - **Motors that must stay in step** (two steppers at one speed on two boards): the clock also gives each node its drift from the reference, by which an output's frequency or a motor's step rate could be corrected *(later)*.
 
 ## 6. The tree
