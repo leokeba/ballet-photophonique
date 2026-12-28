@@ -44,6 +44,13 @@ struct Clip {
     void sort();
 };
 
+// What replay plays of a recording, in order: MIDI messages at their time.
+struct ReplayEvent {
+    uint32_t t;
+    uint8_t order;  // at one time: offs, bends and controllers, ons
+    uint8_t status, a, b;
+};
+
 // Limits (docs/DESIGN.md section 5.6).
 constexpr size_t kMaxNotes = 1536;
 constexpr size_t kMaxBends = 1024;

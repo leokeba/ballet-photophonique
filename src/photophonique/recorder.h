@@ -48,6 +48,32 @@ public:
     virtual void wake() = 0;
 };
 
+// Who else plays the recording in time with this replay (docs/DESIGN.md
+// section 5.8, parts.h). Under the API lock.
+class ReplaySync {
+public:
+    // Replay starts now, or a little later so that every node can begin
+    // together: its start, in the player's time.
+    virtual uint64_t starts(uint64_t nowUs) = 0;
+    // The start of the pass that began at `startUs`, as the ensemble's clock
+    // has it by now.
+    virtual uint64_t passAt(uint64_t startUs) = 0;
+    // The pass is over, and the next one began as it ended.
+    virtual void passed(uint32_t lengthMs) = 0;
+    // The recording stops, starts over or changes: the nodes are played from
+    // here again.
+    virtual void leave() = 0;
+    // Around what replay plays, as against what is played live.
+    virtual void replaying(bool on) = 0;
+
+protected:
+    ~ReplaySync() = default;
+};
+
+// Plays one event of a replay through `midi`: overlapping notes of one pitch
+// are counted in `held`, and the last to end releases it.
+void replay(Midi& midi, uint8_t (&held)[128], const ReplayEvent& e);
+
 class Recorder : public MidiListener {
 public:
     enum class State : uint8_t { Stopped, Armed, Recording, Playing };
@@ -63,6 +89,9 @@ public:
     // Settings, bound by the tree and persisted.
     bool loop = false;
     bool overdub = false;
+
+    // Before begin().
+    void sync(ReplaySync* s) { sync_ = s; }
 
     // After the stored settings are loaded: lists the recordings and loads
     // the current one.
@@ -86,6 +115,7 @@ public:
         std::string name;
         std::string data;
         bool pending = false;
+        bool canWait = false;  // without memory for it, tried again kSaveDelayMs later
     };
 
     // Plays what is due and saves a recording edited kSaveDelayMs ago, from
@@ -122,6 +152,19 @@ public:
 
     const Clip& clip() const { return clip_; }
     State state() const { return state_; }
+    // Raised when what replay plays changes.
+    uint32_t revision() const { return revision_; }
+    // What replay plays, brought up to date: only while stopped.
+    const std::vector<ReplayEvent>& events() {
+        if (eventsDirty_) rebuild();
+        return events_;
+    }
+    // Their memory back, until they are next played or asked for.
+    void forgetEvents() {
+        if (replaying_) return;
+        std::vector<ReplayEvent>().swap(events_);
+        eventsDirty_ = true;
+    }
     uint32_t position() const { return position_; }  // ms, as last announced
     tesser::Api& api() { return api_; }
 
@@ -148,12 +191,8 @@ public:
 private:
     friend void describe(tesser::Object& o, Recorder& recorder);
 
-    struct Event {
-        uint32_t t;
-        uint8_t order;  // at one time: offs, bends and controllers, ons
-        uint8_t status, a, b;
-    };
-
+    // Something replay plays changed.
+    void touched();
     bool recording_() const { return state_ == State::Armed || state_ == State::Recording; }
     tesser::Check editable() const;
     int64_t msSince(uint64_t us) const;  // ms from startUs_ to `us`, floored
@@ -162,7 +201,6 @@ private:
     void startPass(uint64_t nowUs);
     uint64_t playDue(uint64_t nowUs);
     void rebuild();
-    void fire(const Event& e);
     void releaseHeld();
     void closeNote(uint8_t n, uint32_t t);
     void closeOpen(uint32_t t);
@@ -214,8 +252,11 @@ private:
     uint64_t startUs_ = 0;    // the current pass's start
     uint32_t position_ = 0;
     int cue_ = 0;
+    bool lead_ = false;  // replay waits for its start (ReplaySync::starts())
+    ReplaySync* sync_ = nullptr;
+    uint32_t revision_ = 0;
 
-    std::vector<Event> events_;
+    std::vector<ReplayEvent> events_;
     size_t next_ = 0;
     int64_t playedTo_ = -1;  // ms of this pass whose events were played
     bool eventsDirty_ = true;

@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 
+#include "photophonique/parts.h"
 #include "tesser/remote.h"
 
 namespace photophonique {
@@ -43,6 +44,7 @@ Check Ensemble::setDevice(int n, const std::string& id) {
     if (lower == s.device) return Check::ok();
     // Another controller: what was played on the previous one isn't sent
     // there, and the new one gets what is played from now on.
+    follow(n, false);  // its part would play on
     s.device = lower;
     s.address = address;
     s.online = false;
@@ -64,7 +66,21 @@ void Ensemble::play(int slot, int output, bool on, double hz, float duty) {
         h.hz = hz;
         h.duty = duty;
     }
+    if (replaying_ && slots_[slot - 1].part) return;  // its part has it
     send(slot, output);
+}
+
+void Ensemble::follow(int n, bool on) {
+    Slot& s = slots_[n - 1];
+    if (s.part == on) return;
+    s.part = on;
+    if (on) return;
+    send(n, "/part/stop", "null");
+    send(n, 0);
+}
+
+void Ensemble::send(int slot, std::string_view path, std::string_view json) {
+    write(slot, path, json, false);
 }
 
 void Ensemble::send(int slot, int output) {
@@ -98,8 +114,9 @@ void Ensemble::send(int slot, int output) {
     }
 }
 
-Status Ensemble::write(int slot, std::string_view path, std::string_view json) {
+Status Ensemble::write(int slot, std::string_view path, std::string_view json, bool inPart) {
     if (slot < 1 || slot > kSlots) return Status::NotFound;
+    if (inPart && replaying_ && slots_[slot - 1].part) return Status::Ok;
     tesser::RemoteNode* n = node(slot);
     if (!n) {
         dropped_++;
@@ -124,7 +141,8 @@ void Ensemble::tick() {
         Slot& s = slots_[i - 1];
         tesser::RemoteNode* n = node(i);
         bool online = n && n->online();
-        if (online && !s.online) send(i, 0);
+        // A node playing its part is asked where it is instead (Parts).
+        if (online && !s.online && !s.part) send(i, 0);
         s.online = online;
         std::string name = n ? std::string(n->name()) : s.device;
         if (name != names_[i - 1]) {
@@ -145,6 +163,7 @@ const char* const kSlotLabels[RemoteOutputs::kSlots] = {"Node 1", "Node 2", "Nod
 
 void describe(tesser::Object& o, Ensemble& e) {
     o.writeAccess(tesser::Access::User);
+    if (e.parts()) e.parts()->describe(o);
     for (int i = 1; i <= RemoteOutputs::kSlots; i++) {
         auto& slot = o.object(kSlotNames[i - 1]).label(kSlotLabels[i - 1]);
         slot.value("device", [&e, i] { return e.device(i); },
@@ -160,6 +179,7 @@ void describe(tesser::Object& o, Ensemble& e) {
             })
             .doc("Its name under /peers; empty while it isn't found")
             .watch();
+        if (e.parts()) e.parts()->describeSlot(slot, i);
         slot.value("online", [&e, i] {
                 tesser::RemoteNode* n = e.node(i);
                 return n && n->online();

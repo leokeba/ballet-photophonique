@@ -7,6 +7,7 @@ set(PHOTOPHONIQUE_SRCS
     src/photophonique/midi.cpp
     src/photophonique/controllers.cpp
     src/photophonique/ensemble.cpp
+    src/photophonique/parts.cpp
     src/photophonique/smf.cpp
     src/photophonique/recorder.cpp
     src/photophonique/recorder_tree.cpp)
@@ -76,7 +77,8 @@ target_compile_options(photophonique_core PRIVATE ${PHOTOPHONIQUE_WARNINGS})
 
 enable_testing()
 add_executable(photophonique_tests test/test_main.cpp)
-target_link_libraries(photophonique_tests PRIVATE photophonique_core)
+# TesserKIT on its fake platform: the ensemble's nodes and their timelines.
+target_link_libraries(photophonique_tests PRIVATE photophonique_core tesserkit_fake)
 set_target_properties(photophonique_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(photophonique_tests PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 add_test(NAME photophonique_tests COMMAND photophonique_tests)
@@ -92,7 +94,7 @@ target_compile_options(photophonique_host PRIVATE ${PHOTOPHONIQUE_WARNINGS})
 
 if(PHOTOPHONIQUE_SANITIZE)
     # Every library in the binary, so it is instrumented alike.
-    foreach(t tesser_core photophonique_core photophonique_tests photophonique_host)
+    foreach(t tesser_core nowtp_core tesserkit_core tesserkit_fake photophonique_core photophonique_tests photophonique_host)
         target_compile_options(${t} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
         target_link_options(${t} PRIVATE -fsanitize=address,undefined)
     endforeach()

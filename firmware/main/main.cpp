@@ -18,6 +18,8 @@
 #include "TesserKIT.h"
 #include "board.h"
 #include "clip_files.h"
+#include "tesserkit/network_clock.h"
+#include "tesserkit/timeline.h"
 #include "views.h"
 
 #if __has_include("secrets.h")
@@ -39,6 +41,10 @@ tesserkit::Auth auth(dev);  // open until an admin account exists
 tesserkit::ArtNet artnet(dev);
 tesserkit::UdpApi udp(dev);  // the controllers on the LAN, under /peers
 tesserkit::Peers peers(dev);  // how they are reached (UDP, then NowTP), and signed in to
+// Playing in time (DESIGN 5.8): the ensemble's network time, over UDP and
+// ESP-NOW, and this controller's own part of a master's recording, at /part.
+tesserkit::NetworkClock netClock(dev, &udp);
+tesserkit::Timeline part(dev, "part");
 // The launcher's USB way: envelopes on the console's UART, one per line, with
 // Admin access (physical access). Logs stay at warnings, so that few land in
 // the middle of a reply (sdkconfig.defaults).
@@ -56,6 +62,22 @@ photophonique::Ensemble ensemble;
 // Recordings in recordings/*.mid, replayed by the player's task.
 ClipFilesOnFiles clipFiles(files);
 photophonique::Recorder recorder(dev.api(), midi, clipFiles, photophonique::defaultClock());
+
+// The nodes' parts of the recording, sent ahead and started together.
+class EnsembleTime : public photophonique::NetworkTime {
+public:
+    bool synced() override { return netClock.timeSynced(); }
+    uint64_t networkUs(uint64_t localUs) override {
+        // Now's, and the way from now to `localUs`: the clock says local
+        // times for network ones only.
+        uint64_t now = netClock.networkTimeUs();
+        return now + (localUs - static_cast<uint64_t>(netClock.localTimeUs(now)));
+    }
+    uint64_t localUs(uint64_t networkUs) override {
+        return static_cast<uint64_t>(netClock.localTimeUs(networkUs));
+    }
+} ensembleTime;
+photophonique::Parts parts(dev.api(), midi, ensemble, recorder, ensembleTime);
 
 }  // namespace
 
@@ -141,6 +163,7 @@ extern "C" void app_main() {
         photophonique::defaultPwm().poll();
         ensemble.tick();
         midi.controllers.tick(nowMs);
+        parts.tick(nowMs);
     });
 
     dev.cors("https://leokeba.github.io");  // the launcher, reaching the device by its address

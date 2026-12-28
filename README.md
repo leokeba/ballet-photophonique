@@ -40,6 +40,10 @@ curl -X PUT http://<ip>/api/recorder/recording -d '"Take 1"'
 curl -X PUT http://<ip>/api/recorder/play -d null
 ```
 
+### In time on several controllers
+
+A controller can play others' outputs (`/ensemble`: name them in its slots, then map keys to them). By default each plays what it is sent, as it arrives. With **Timing** set to **In time** (`/ensemble/timing`), each is sent its part of the recording while the recorder is stopped, and they all start and stay together on a shared clock, whatever the network does meanwhile. Wait until each slot's part says `ready` before playing; a slot without its part plays as it is sent.
+
 ## Updates
 
 Each push to `main` publishes a release (`.github/workflows/release.yml`). The controllers check for one daily and install it from `/sys/firmware/github`, or from the interface. A new board takes `ballet-photophonique-esp32-factory.bin` at offset 0 over USB:

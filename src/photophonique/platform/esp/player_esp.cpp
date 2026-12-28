@@ -43,6 +43,7 @@ void run(void* arg) {
     for (;;) {
         uint64_t wait;
         Recorder::SaveJob job;
+        job.canWait = true;
         {
             tesser::Lock lock(*p->api);
             wait = p->recorder->poll(&job);

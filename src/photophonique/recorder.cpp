@@ -1,10 +1,12 @@
 #include "photophonique/recorder.h"
 
 #include <math.h>
+#include <stdlib.h>
 
 #include <algorithm>
 
 #include "photophonique/smf.h"
+#include "photophonique/stable_sort.h"
 #include "tesser/platform.h"
 
 namespace photophonique {
@@ -20,6 +22,17 @@ tesser::Check busy() {
 
 using tesser::Check;
 using tesser::Status;
+
+void replay(Midi& midi, uint8_t (&held)[128], const ReplayEvent& e) {
+    if (e.status == 0x90) {
+        midi.message(0x90, e.a, e.b);
+        if (held[e.a] < 255) held[e.a]++;
+    } else if (e.status == 0x80) {
+        if (held[e.a] && --held[e.a] == 0) midi.message(0x80, e.a, 0);
+    } else {
+        midi.message(e.status, e.a, e.b);
+    }
+}
 
 Recorder::Recorder(tesser::Api& api, Midi& midi, ClipFiles& files, PlayerClock& clock)
     : api_(api), midi_(midi), files_(files), clock_(clock) {
@@ -43,6 +56,8 @@ Check Recorder::record() {
     if (recording_()) return Check::ok();
     uint64_t now = clock_.nowUs();
     if (overdub && !name_.empty() && clip_.length > 0) {
+        // What it adds is in no node's part.
+        if (sync_) sync_->leave();
         // Onto the current recording: from where it plays, else from its start.
         if (state_ != State::Playing) {
             releaseHeld();
@@ -65,7 +80,7 @@ Check Recorder::record() {
     name_ = takeName();
     take_ = true;
     clip_ = std::move(c);
-    eventsDirty_ = true;
+    touched();
     for (auto& o : open_) o = 0;
     restartPass();
     fullSaid_ = false;
@@ -81,8 +96,11 @@ Check Recorder::play() {
     if (recording_()) stop();
     if (name_.empty()) return Check::fail(Status::NotAllowed, "no recording chosen");
     if (clip_.length == 0) return Check::fail(Status::NotAllowed, "the recording is empty");
+    if (sync_) sync_->leave();
     releaseHeld();
-    startPass(clock_.nowUs());
+    uint64_t now = clock_.nowUs();
+    startPass(sync_ ? sync_->starts(now) : now);
+    lead_ = startUs_ > now;
     replaying_ = true;
     setState(State::Playing);
     clock_.wake();
@@ -92,6 +110,8 @@ Check Recorder::play() {
 void Recorder::stop() {
     uint32_t at = state_ == State::Armed ? 0 : now();
     bool replayed = replaying_;
+    if (replayed && sync_) sync_->leave();
+    lead_ = false;
     switch (state_) {
         case State::Armed:
             dropTake();
@@ -151,7 +171,7 @@ Check Recorder::choose(const std::string& name) {
     if (name.empty()) {
         name_.clear();
         clip_ = Clip();
-        eventsDirty_ = true;
+        touched();
     } else {
         Check c = load(name);
         if (!c.isOk()) return c;
@@ -185,7 +205,8 @@ uint32_t Recorder::timeOf(uint64_t us) const {
 
 uint32_t Recorder::now() {
     if (state_ == State::Stopped || state_ == State::Armed) return position_;
-    return timeOf(clock_.nowUs());
+    uint64_t us = clock_.nowUs();
+    return lead_ && us < startUs_ ? 0 : timeOf(us);
 }
 
 // Replay.
@@ -230,21 +251,35 @@ uint64_t Recorder::playDue(uint64_t now) {
         stop();
         return kIdle;
     }
+    if (sync_) startUs_ = sync_->passAt(startUs_);
     if (eventsDirty_) rebuild();
     for (;;) {
         int64_t pos = msSince(now);
+        if (lead_ && pos >= 0) {
+            // The page's own clock ran from the announced start: again from
+            // here (it looks at a position that changes).
+            lead_ = false;
+            setPosition(static_cast<uint32_t>(std::max<int64_t>(pos, 1)));
+        }
         int64_t limit = std::min<int64_t>(pos, clip_.length);
-        while (next_ < events_.size() && events_[next_].t <= limit) fire(events_[next_++]);
+        while (next_ < events_.size() && events_[next_].t <= limit) {
+            if (sync_) sync_->replaying(true);
+            replay(midi_, held_, events_[next_++]);
+            if (sync_) sync_->replaying(false);
+        }
         if (limit > playedTo_) playedTo_ = limit;
         if (pos < clip_.length) break;
         // The end of a pass.
         if (state_ == State::Recording) closeOpen(clip_.length);
+        if (sync_) sync_->replaying(true);
         releaseHeld();
+        if (sync_) sync_->replaying(false);
         if (!loop) {
             stop();
             return kIdle;
         }
         startUs_ += clip_.length * 1000ull;
+        if (sync_) sync_->passed(clip_.length);
         next_ = 0;
         playedTo_ = -1;
         restartPass();
@@ -293,8 +328,8 @@ void Recorder::rebuild() {
         started[p.c] = true;
         events_.push_back({p.t, 1, 0xB0, p.c, p.v});
     }
-    std::stable_sort(events_.begin(), events_.end(),
-                     [](const Event& x, const Event& y) { return x.t != y.t ? x.t < y.t : x.order < y.order; });
+    stableSort(events_.begin(), events_.end(),
+                     [](const ReplayEvent& x, const ReplayEvent& y) { return x.t != y.t ? x.t < y.t : x.order < y.order; });
     // What is past isn't replayed.
     next_ = 0;
     while (next_ < events_.size() && static_cast<int64_t>(events_[next_].t) <= playedTo_) next_++;
@@ -311,16 +346,10 @@ void Recorder::rebuild() {
     eventsDirty_ = false;
 }
 
-void Recorder::fire(const Event& e) {
-    if (e.status == 0x90) {
-        midi_.message(0x90, e.a, e.b);
-        if (held_[e.a] < 255) held_[e.a]++;
-    } else if (e.status == 0x80) {
-        // Overlapping notes of one pitch: the last to end releases it.
-        if (held_[e.a] && --held_[e.a] == 0) midi_.message(0x80, e.a, 0);
-    } else {
-        midi_.message(e.status, e.a, e.b);
-    }
+void Recorder::touched() {
+    eventsDirty_ = true;
+    revision_++;
+    if (replaying_ && sync_) sync_->leave();
 }
 
 void Recorder::releaseHeld() {
@@ -362,7 +391,7 @@ void Recorder::heard(uint8_t status, uint8_t data1, uint8_t data2, uint32_t ageM
     } else {
         closeOpen(t);
     }
-    eventsDirty_ = true;
+    touched();
     dirty_ = true;
     changedClip();
 }
@@ -476,7 +505,7 @@ void Recorder::dropTake() {
     clip_ = Clip();
     if (!previous.empty() && !load(previous).isOk()) previous.clear();
     name_ = previous;
-    eventsDirty_ = true;
+    touched();
     announce(nodes.recording);
     changedClip();
 }
@@ -658,7 +687,7 @@ Check Recorder::edit(JsonVariantConst body) {
         clip_.ccs.push_back(p);
     }
     clip_.sort();
-    eventsDirty_ = true;
+    touched();
     markDirty();
     changedClip();
     return Check::ok();
@@ -691,7 +720,7 @@ Check Recorder::quantize(JsonVariantConst body) {
         n.t = t;
     }
     clip_.sort();
-    eventsDirty_ = true;
+    touched();
     markDirty();
     changedClip();
     return Check::ok();
@@ -701,7 +730,7 @@ Check Recorder::setLength(uint32_t ms) {
     Check c = editable();
     if (!c.isOk()) return c;
     clip_.length = ms;
-    eventsDirty_ = true;
+    touched();
     markDirty();
     announce(nodes.length);
     return Check::ok();
@@ -779,7 +808,7 @@ Check Recorder::remove(const std::string& name) {
         dirty_ = false;
         name_.clear();
         clip_ = Clip();
-        eventsDirty_ = true;
+        touched();
         setPosition(0);
         announce(nodes.recording);
         changedClip();
@@ -831,7 +860,7 @@ void Recorder::adopt(Clip&& c) {
     for (Note& n : clip_.notes) n.id = nextId_++;
     for (BendPoint& b : clip_.bends) b.id = nextId_++;
     for (CcPoint& p : clip_.ccs) p.id = nextId_++;
-    eventsDirty_ = true;
+    touched();
     dirty_ = false;
 }
 
@@ -847,6 +876,16 @@ bool Recorder::beginSave(SaveJob& job) {
     }
     dirty_ = false;
     if (name_.empty() || take_) return false;
+    if (job.canWait) {
+        // No memory for the file now (it plays, a page is read): later,
+        // rather than abort. The way malloc() says so.
+        void* room = malloc(smf::room(clip_) + 4 * clip_.notes.size());
+        if (!room) {
+            markDirty();
+            return false;
+        }
+        free(room);
+    }
     job.name = name_;
     job.data = smf::write(clip_);
     job.pending = true;

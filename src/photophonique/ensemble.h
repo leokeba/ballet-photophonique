@@ -23,6 +23,8 @@ class RemoteNode;
 
 namespace photophonique {
 
+class Parts;
+
 class Ensemble : public RemoteOutputs {
 public:
     // The object the transports mount the controllers under (/peers),
@@ -47,7 +49,22 @@ public:
     // outputs' patches but not saved on the node (TesserAPI's persist
     // false, over the wire since 8285ae6). Not resent when the controller
     // comes back: a mapping that must hold renews it.
-    tesser::Status write(int slot, std::string_view path, std::string_view json) override;
+    tesser::Status write(int slot, std::string_view path, std::string_view json, bool inPart) override;
+
+    // Playing in time (docs/DESIGN.md section 5.8, parts.h). While the
+    // recorder replays (replaying(true) around what it plays), a slot whose
+    // node plays its own part isn't sent what the part has; its state is
+    // kept as if it were. What is played live still goes. follow(n, false):
+    // the node is played from here again, and gets that state.
+    void replaying(bool on) { replaying_ = on; }
+    void follow(int n, bool on);
+    bool following(int n) const { return slots_[n - 1].part; }
+    // A write to slot `n`'s controller after those before it, not saved.
+    void send(int slot, std::string_view path, std::string_view json);
+    // The slots' parts, shown under /ensemble once set (before the tree is
+    // described).
+    void parts(Parts* p) { parts_ = p; }
+    Parts* parts() const { return parts_; }
 
     // A controller back online gets the state of the outputs played there,
     // and the names follow the controllers: from the device's tick, under
@@ -70,6 +87,7 @@ private:
         std::string device;
         tesser::PeerAddress address;  // the device id's bytes
         bool online = false;          // as of the last tick()
+        bool part = false;            // its node plays its own part
         Held held[kMaxOutputs];
     };
 
@@ -80,6 +98,8 @@ private:
     Slot slots_[kSlots];
     std::string names_[kSlots];
     tesser::Node* namesNode_ = nullptr;
+    bool replaying_ = false;
+    Parts* parts_ = nullptr;
     uint32_t sent_ = 0;
     uint32_t dropped_ = 0;
 };

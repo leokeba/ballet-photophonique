@@ -73,6 +73,11 @@ public:
     // What a mapping writes for a value, as JSON: a number (an integer if
     // `integer`), or a boolean for a gate (or a boolean node).
     enum class Kind : uint8_t { Number, Integer, Boolean };
+    // Whether a node's part of a recording has what this mapping writes
+    // there (docs/DESIGN.md section 5.8): not one that renews, whose node is
+    // to stop when its master no longer writes, nor a path a part's line
+    // can't hold.
+    static bool partHas(const CcMapping& m);
     static std::string mapped(const CcMapping& m, uint8_t value, Kind kind);
 
     const int8_t (&values() const)[kControllers] { return values_; }

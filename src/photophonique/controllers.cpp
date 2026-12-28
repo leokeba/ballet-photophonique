@@ -54,6 +54,14 @@ std::string Controllers::mapped(const CcMapping& m, uint8_t value, Kind kind) {
     return buf;
 }
 
+bool Controllers::partHas(const CcMapping& m) {
+    if (!m.slot || m.renew || m.path.size() < 2 || m.path[0] != '/') return false;
+    for (char c : m.path) {
+        if (static_cast<unsigned char>(c) <= ' ') return false;
+    }
+    return true;
+}
+
 Controllers::Kind Controllers::kindOf(const CcMapping& m) const {
     // Another controller's node isn't known here: a number.
     if (m.slot || !api_) return Kind::Number;
@@ -135,7 +143,7 @@ void Controllers::write(size_t i, const std::string& json) {
     sent_[i].atMs = nowMs_;
     writes_++;
     if (m.slot) {
-        Status s = remote_ ? remote_->write(m.slot, m.path, json) : Status::NotFound;
+        Status s = remote_ ? remote_->write(m.slot, m.path, json, partHas(m)) : Status::NotFound;
         result(i, generation_, s == Status::Ok ? std::string()
                                                : "slot " + std::to_string(m.slot) + " " + m.path + ": " +
                                                      (s == Status::NotFound  ? "no controller"

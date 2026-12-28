@@ -46,9 +46,11 @@ public:
     virtual const Names& names() const = 0;
     virtual void namesNode(tesser::Node* node) = 0;
     // Writes `json` to `path` on slot `slot`'s controller, without waiting
-    // (a controller's mapping, controllers.h). Ok, or why it wasn't sent:
-    // NotFound (no controller in the slot), Timeout (offline), Busy.
-    virtual tesser::Status write(int slot, std::string_view path, std::string_view json) = 0;
+    // (a controller's mapping, controllers.h). `inPart`: a node playing its
+    // own part of the recording has it there (section 5.8, partHas()). Ok,
+    // or why it wasn't sent: NotFound (no controller in the slot), Timeout
+    // (offline), Busy.
+    virtual tesser::Status write(int slot, std::string_view path, std::string_view json, bool inPart) = 0;
 
 protected:
     ~RemoteOutputs() = default;
