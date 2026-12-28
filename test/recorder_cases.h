@@ -4,6 +4,7 @@
 #include <map>
 
 #include "midi_cases.h"
+#include "photophonique/stable_sort.h"
 
 using photophonique::BendPoint;
 using photophonique::Clip;
@@ -103,6 +104,22 @@ std::string bytes(std::initializer_list<int> b) {
 }
 
 }  // namespace
+
+TEST(stable_sort_in_place) {
+    uint32_t seed = 7;
+    for (int n = 0; n < 400; n += 1 + n / 7) {
+        std::vector<std::pair<int, int>> a;
+        for (int i = 0; i < n; i++) {
+            seed = seed * 1103515245 + 12345;
+            a.push_back({static_cast<int>(seed >> 16) % (1 + n / 3), i});
+        }
+        auto b = a;
+        auto less = [](const std::pair<int, int>& x, const std::pair<int, int>& y) { return x.first < y.first; };
+        photophonique::stableSort(a.begin(), a.end(), less);
+        std::stable_sort(b.begin(), b.end(), less);
+        CHECK(a == b);
+    }
+}
 
 TEST(smf_round_trip) {
     Clip c = sampleClip();

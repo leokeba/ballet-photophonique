@@ -1,5 +1,7 @@
 #include "photophonique/smf.h"
 
+#include "photophonique/stable_sort.h"
+
 #include <math.h>
 
 #include <string.h>
@@ -9,10 +11,10 @@
 namespace photophonique {
 
 void Clip::sort() {
-    std::stable_sort(notes.begin(), notes.end(),
+    stableSort(notes.begin(), notes.end(),
                      [](const Note& a, const Note& b) { return a.t != b.t ? a.t < b.t : a.n < b.n; });
-    std::stable_sort(bends.begin(), bends.end(), [](const BendPoint& a, const BendPoint& b) { return a.t < b.t; });
-    std::stable_sort(ccs.begin(), ccs.end(), [](const CcPoint& a, const CcPoint& b) { return a.t < b.t; });
+    stableSort(bends.begin(), bends.end(), [](const BendPoint& a, const BendPoint& b) { return a.t < b.t; });
+    stableSort(ccs.begin(), ccs.end(), [](const CcPoint& a, const CcPoint& b) { return a.t < b.t; });
 }
 
 namespace smf {
@@ -33,39 +35,41 @@ void putVlq(std::string& s, uint32_t v) {
     while (n) s.push_back(static_cast<char>(buf[--n]));
 }
 
-struct Out {
-    uint32_t tick;
-    uint8_t order;  // at one tick: offs, then bends and controllers, then ons, then the end marker
-    uint8_t bytes[3];
-};
-
 // The recording's length, when notes run past it: a Marker named "end".
 constexpr const char kEndMarker[] = "end";
 
 }  // namespace
+
+size_t room(const Clip& clip) {
+    // Each event's three bytes and its delta: 2 bytes, but for the pauses.
+    return 256 + (clip.notes.size() * 2 + clip.bends.size() + clip.ccs.size()) * 6;
+}
 
 std::string write(const Clip& clip) {
     double bpm = clip.bpm >= kMinBpm && clip.bpm <= kMaxBpm ? clip.bpm : 120.0;
     double ticksPerMs = bpm * kPpq / 60000.0;
     auto tick = [ticksPerMs](uint32_t ms) { return static_cast<uint32_t>(lround(ms * ticksPerMs)); };
 
-    std::vector<Out> events;
-    events.reserve(clip.notes.size() * 2 + clip.bends.size() + clip.ccs.size() + 1);
-    for (const Note& n : clip.notes) {
-        events.push_back({tick(n.t), 2, {0x90, n.n, n.v}});
-        events.push_back({tick(n.t + n.d), 0, {0x80, n.n, 64}});
-    }
-    for (const BendPoint& b : clip.bends) {
-        uint16_t v = static_cast<uint16_t>(b.v + 8192);
-        events.push_back({tick(b.t), 1, {0xE0, static_cast<uint8_t>(v & 0x7F), static_cast<uint8_t>(v >> 7)}});
-    }
-    for (const CcPoint& p : clip.ccs) events.push_back({tick(p.t), 1, {0xB0, p.c, p.v}});
-    events.push_back({tick(clip.length), 3, {0xFF, 0x06, 3}});  // the end marker's head; its text follows
-    std::stable_sort(events.begin(), events.end(), [](const Out& a, const Out& b) {
-        return a.tick != b.tick ? a.tick < b.tick : a.order < b.order;
+    // The notes' ends in order, as indexes: with it, everything is in order
+    // already, and merged as it is written. A list of every event was 19 KB
+    // in one block for 1200 notes, more than a controller that plays has.
+    static_assert(kMaxNotes <= UINT16_MAX, "ends holds indexes");
+    std::vector<uint16_t> ends(clip.notes.size());
+    for (size_t i = 0; i < ends.size(); i++) ends[i] = static_cast<uint16_t>(i);
+    stableSort(ends.begin(), ends.end(), [&](uint16_t x, uint16_t y) {
+        return tick(clip.notes[x].t + clip.notes[x].d) < tick(clip.notes[y].t + clip.notes[y].d);
     });
 
-    std::string track;
+    // The track after its header, in one string: its length is written last.
+    std::string track("MThd", 4);
+    track.reserve(room(clip));
+    put32(track, 6);
+    track.append("\x00\x00\x00\x01", 4);  // type 0, one track
+    track.push_back(static_cast<char>(kPpq >> 8));
+    track.push_back(static_cast<char>(kPpq & 0xFF));
+    track.append("MTrk", 4);
+    const size_t lengthAt = track.size();
+    put32(track, 0);
     uint32_t tempo = static_cast<uint32_t>(lround(60000000.0 / bpm));
     track.append("\x00\xFF\x51\x03", 4);
     track.push_back(static_cast<char>(tempo >> 16 & 0xFF));
@@ -75,25 +79,50 @@ std::string write(const Clip& clip) {
     track.push_back(static_cast<char>(clip.beats ? clip.beats : 4));
     track.append("\x02\x18\x08", 3);  // a quarter note per beat
     uint32_t at = 0;
-    for (const Out& e : events) {
-        putVlq(track, e.tick - at);
-        at = e.tick;
-        track.append(reinterpret_cast<const char*>(e.bytes), 3);
-        if (e.order == 3) track.append(kEndMarker, 3);
+    auto put = [&track, &at](uint32_t t, uint8_t b0, uint8_t b1, uint8_t b2) {
+        putVlq(track, t - at);
+        at = t;
+        track.push_back(static_cast<char>(b0));
+        track.push_back(static_cast<char>(b1));
+        track.push_back(static_cast<char>(b2));
+    };
+    // At one tick: offs, then bends, controllers, ons, then the end marker.
+    const uint32_t none = UINT32_MAX;
+    const uint32_t length = tick(clip.length);
+    bool marked = false;
+    for (size_t off = 0, bend = 0, cc = 0, on = 0;;) {
+        uint32_t offAt = off < ends.size() ? tick(clip.notes[ends[off]].t + clip.notes[ends[off]].d) : none;
+        uint32_t bendAt = bend < clip.bends.size() ? tick(clip.bends[bend].t) : none;
+        uint32_t ccAt = cc < clip.ccs.size() ? tick(clip.ccs[cc].t) : none;
+        uint32_t onAt = on < clip.notes.size() ? tick(clip.notes[on].t) : none;
+        uint32_t next = std::min(std::min(offAt, bendAt), std::min(ccAt, onAt));
+        if (!marked && length < next) {
+            marked = true;
+            put(length, 0xFF, 0x06, 3);
+            track.append(kEndMarker, 3);
+        } else if (next == none) {
+            break;
+        } else if (offAt == next) {
+            put(offAt, 0x80, clip.notes[ends[off++]].n, 64);
+        } else if (bendAt == next) {
+            uint16_t v = static_cast<uint16_t>(clip.bends[bend++].v + 8192);
+            put(bendAt, 0xE0, static_cast<uint8_t>(v & 0x7F), static_cast<uint8_t>(v >> 7));
+        } else if (ccAt == next) {
+            const CcPoint& p = clip.ccs[cc++];
+            put(ccAt, 0xB0, p.c, p.v);
+        } else {
+            const Note& n = clip.notes[on++];
+            put(onAt, 0x90, n.n, n.v);
+        }
     }
-    uint32_t end = std::max(at, tick(clip.length));
+    uint32_t end = std::max(at, length);
     putVlq(track, end - at);
     track.append("\xFF\x2F\x00", 3);
 
-    std::string s("MThd", 4);
-    put32(s, 6);
-    s.append("\x00\x00\x00\x01", 4);  // type 0, one track
-    s.push_back(static_cast<char>(kPpq >> 8));
-    s.push_back(static_cast<char>(kPpq & 0xFF));
-    s.append("MTrk", 4);
-    put32(s, static_cast<uint32_t>(track.size()));
-    s += track;
-    return s;
+    std::string size;
+    put32(size, static_cast<uint32_t>(track.size() - lengthAt - 4));
+    track.replace(lengthAt, 4, size);
+    return track;
 }
 
 namespace {
