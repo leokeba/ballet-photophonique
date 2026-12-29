@@ -972,6 +972,7 @@ void Recorder::adopt(std::unique_ptr<smf::Bytes> file, const smf::Info& info) {
     cutSaid_ = false;
     file_ = std::make_shared<SharedFile>(std::move(file));
     info_ = info;
+    version_++;
     clip_.length = info.length;
     clip_.bpm = info.bpm;
     clip_.beats = static_cast<uint8_t>(info.beats);
@@ -1093,6 +1094,7 @@ CcPoint* Recorder::findCc(uint32_t id) {
 void Recorder::changedClip() {
     announce(nodes.playOnly);
     announce(nodes.contents);
+    announce(nodes.version);
     announce(nodes.notes);
     announce(nodes.bends);
     announce(nodes.ccs);

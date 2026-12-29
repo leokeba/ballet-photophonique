@@ -327,3 +327,20 @@ TEST(long_recordings_have_parts) {
     r.go(50);
     CHECK_EQ(r.node[1].value("/part/state"), "\"idle\"");
 }
+
+TEST(long_files_have_a_version) {
+    RecRig r;
+    CHECK(r.store("Short", longFile(100)).isOk());
+    CHECK(r.store("Show", longFile(1600)).isOk());
+    CHECK(r.rec.choose("Show").isOk());
+    const uint32_t first = r.rec.version();
+    CHECK(first != 0);
+    CHECK_EQ(r.get("/recorder/version").body, std::to_string(first));
+    // Another file of the same size: a page knows to read it again.
+    std::string other = longFile(1600);
+    other[other.size() - 9] = static_cast<char>(other[other.size() - 9] ^ 1);
+    CHECK(r.store("Show", other).isOk());
+    CHECK(r.rec.version() != 0 && r.rec.version() != first);
+    CHECK(r.rec.choose("Short").isOk());
+    CHECK_EQ(r.rec.version(), 0u);
+}

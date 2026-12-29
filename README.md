@@ -33,7 +33,7 @@ The **Record** page has the keyboard, the recorder and the recordings. **Record*
 
 Edit in the piano roll: double-click for a note, drag to move it, drag its right edge to resize, Delete to remove, the arrows to nudge; drag on empty space to select several; the velocity field sets the selection's; **Quantize** snaps it to the grid; the lane under the notes is the pitch bend; the red handle is the end. Ctrl or Cmd+Z undoes. Recordings download as `.mid` for a DAW and upload back from the list under the recorder.
 
-A recording of more than 1536 notes (or 1024 bend or controller points) plays from its file: upload a MIDI file of up to 256 KB, about 25,000 notes. It loops and plays in time like any other, but isn't shown or edited in the piano roll: change it in a DAW and upload it again.
+A recording of more than 1536 notes (or 1024 bend or controller points) plays from its file: upload a MIDI file of up to 256 KB, about 25,000 notes. It loops and plays in time like any other. The piano roll edits it too, but on the page: nothing changes on the controller until **Save**, which stops the recording if it plays. Its tracks, channels and tempo changes are kept; its tempo is changed in a DAW. **Download** keeps the page's copy as a `.mid`.
 
 A show can start a recording without a browser: a timer (`/sys/timers`) calling `/recorder/play` or setting `/recorder/recording`, an Art-Net channel mapped to `/recorder/playing` (a gate) or `/recorder/cue` (the n-th recording), or any client:
 

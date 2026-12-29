@@ -7,6 +7,10 @@
 // test/recorder/serial_bridge.py reaches it as socket://127.0.0.1:<port>.
 //
 //   ./build/photophonique_host 8140
+//
+// With --read, what the recorder reads in each file named on its input, a
+// line of JSON each: test/recorder/smf_test.mjs compares it with what
+// x-recorder reads.
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -16,6 +20,9 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <fstream>
+#include <iostream>
+#include <iterator>
 #include <map>
 #include <string>
 
@@ -100,9 +107,38 @@ struct HostClock : PlayerClock {
     void wake() override {}  // the loop polls every millisecond
 };
 
+int readFiles() {
+    std::string path;
+    while (std::getline(std::cin, path)) {
+        std::ifstream in(path, std::ios::binary);
+        std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Clip c;
+        if (const char* why = smf::read(data, c)) {
+            printf("{\"error\":\"%s\"}\n", why);
+            continue;
+        }
+        printf("{\"length\":%u,\"bpm\":%.4f,\"beats\":%d,\"notes\":[", static_cast<unsigned>(c.length),
+               static_cast<double>(c.bpm), c.beats);
+        const char* sep = "";
+        for (const Note& n : c.notes) {
+            printf("%s[%u,%u,%d,%d]", sep, static_cast<unsigned>(n.t), static_cast<unsigned>(n.d), n.n, n.v);
+            sep = ",";
+        }
+        printf("],\"bends\":[");
+        sep = "";
+        for (const BendPoint& b : c.bends) printf("%s[%u,%d]", sep, static_cast<unsigned>(b.t), b.v), sep = ",";
+        printf("],\"ccs\":[");
+        sep = "";
+        for (const CcPoint& p : c.ccs) printf("%s[%u,%d,%d]", sep, static_cast<unsigned>(p.t), p.c, p.v), sep = ",";
+        printf("]}\n");
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--read") return readFiles();
     int port = argc > 1 ? atoi(argv[1]) : 8140;
     signal(SIGPIPE, SIG_IGN);
 

@@ -30,6 +30,12 @@
 // thins a recorded knob's (the selected points, or every lane's). Ctrl or
 // Cmd+Z undoes. Each gesture is one /recorder/edit (split under the request
 // limit), shown at once and reconciled with what the controller announces.
+//
+// A recording too long for the controller's memory (playOnly) is edited here
+// instead: its file is read (tesser.download), the same gestures change this
+// page's copy, and Save puts it back in one piece (tesser.upload), which
+// stops it if it plays. Until then the controller plays the file it has.
+// Its copy outlives the element, not the page.
 // Stop all stops replay, turns everything off (/midi/off: rest values too)
 // and stops the motors of the slots the mappings write (/motors/stop).
 
@@ -57,6 +63,7 @@ const STORE_GRID = 'x-recorder:grid';
 const STORE_ZOOM = 'x-recorder:zoom';
 const STORE_HIDDEN = 'x-recorder:hidden';
 const STORE_ADDED = 'x-recorder:added';
+const MAX_FILE = 262144; // kMaxPlayedFile, the longest the controller plays
 const BEND = 'bend'; // the pitch bend's lane; a number is that controller's
 const THIN = 3; // Simplify: how far (in 0–127 steps) a thinned knob may stray
 const REST_MS = 250; // Simplify: a pause this long, the knob at rest
@@ -167,8 +174,312 @@ const keySet = (store) => {
   }
 };
 
+// A Standard MIDI file, edited here: a recording too long for the
+// controller's memory (play-only). It is read by the controller's own rules
+// (src/photophonique/smf.cpp), which test/recorder/smf_test.mjs checks, and
+// written back with what they pass over: its tracks, channels, tempo map,
+// names, programs. Its notes and points have their place in ticks, `at`
+// (and `to`, a note's end), beside the milliseconds shown.
+const byTime = (a, b) => a.at - b.at;
+const END = 'end'; // the marker of a recording's length
+class MidiFile {
+  #tempos = [{ at: 0, ms: 0, us: 500000 }];
+  #smpte = 0; // ms per tick, in SMPTE time
+  #id = 1;
+
+  constructor(bytes) {
+    let p = 0;
+    let stop = bytes.length;
+    const fail = (why) => {
+      throw new Error(why);
+    };
+    const byte = () => (p < stop ? bytes[p++] : fail('truncated file'));
+    const be = (n) => {
+      let v = 0;
+      while (n--) v = v * 256 + byte();
+      return v;
+    };
+    const vlq = () => {
+      let v = 0;
+      for (let i = 0; i < 4; i++) {
+        const b = byte();
+        v = (v << 7) | (b & 0x7f);
+        if (b < 0x80) return v;
+      }
+      return fail('bad length');
+    };
+    if (be(4) !== 0x4d546864) fail('not a Standard MIDI file');
+    const header = be(4);
+    this.type = be(2);
+    const count = be(2);
+    this.division = be(2);
+    p += header - 6;
+    if (header < 6 || this.type > 1 || !this.division) fail('not a type 0 or 1 file');
+    if (this.division & 0x8000) {
+      const fps = 256 - (this.division >> 8);
+      this.#smpte = 1000 / ((fps === 29 ? 29.97 : fps) * (this.division & 0xff));
+    }
+
+    // Every track's events, then merged: at one tick, the earlier track's
+    // first.
+    this.tracks = [];
+    const events = [];
+    this.beats = 0;
+    this.markAt = -1; // the end marker's tick
+    while (this.tracks.length < count && bytes.length - p >= 8) {
+      const id = be(4);
+      const size = be(4);
+      if (size > bytes.length - p) fail('truncated file');
+      if (id !== 0x4d54726b) {
+        p += size;
+        continue;
+      }
+      stop = p + size;
+      const track = this.tracks.length;
+      let at = 0;
+      let running = 0;
+      while (p < stop) {
+        at += vlq();
+        let s = running;
+        if (bytes[p] & 0x80) s = byte();
+        else if (!running || p >= stop) fail('data without a status');
+        const from = p;
+        if (s >= 0xf0) {
+          const type = s === 0xff ? byte() : -1;
+          const n = vlq();
+          const body = p;
+          if (n > stop - p) fail('truncated track');
+          p += n;
+          if (type === 0x2f) break;
+          if (type === 6 && String.fromCharCode(...bytes.subarray(body, Math.min(p, body + 4))) === END) {
+            this.markAt = at;
+            continue;
+          }
+          if (type === 0x58 && n && !this.beats) this.beats = Math.min(16, bytes[body] || 4);
+          const us = type === 0x51 && n === 3 ? (bytes[body] << 16) | (bytes[body + 1] << 8) | bytes[body + 2] : 0;
+          events.push({ at, track, s, d: bytes.subarray(from, p), us });
+          continue;
+        }
+        running = s;
+        const a = byte() & 0x7f;
+        const kind = s >> 4;
+        const b = kind === 0xc || kind === 0xd ? 0 : byte() & 0x7f;
+        events.push({ at, track, s, kind, a, b, d: bytes.subarray(from, p) });
+      }
+      p = stop;
+      stop = bytes.length;
+      this.tracks.push({ end: at, kept: [] });
+    }
+    events.sort(byTime);
+
+    this.beats ||= 4;
+    const first = events.find((e) => e.us);
+    this.bpm = first ? clamp(6e7 / first.us, 20, 300) : 120;
+    if (!this.#smpte) {
+      for (const e of events) if (e.us) this.#tempos.push({ at: e.at, ms: this.msAt(e.at), us: e.us });
+    }
+
+    // Notes, by the pitch that sounds, on whatever channel.
+    const notes = [];
+    const bends = [];
+    const ccs = [];
+    const open = new Map();
+    const close = (n, at, off = null) => {
+      const note = open.get(n);
+      if (!note) return;
+      note.to = at;
+      note.off = off;
+      open.delete(n);
+    };
+    for (const e of events) {
+      const { at, track, kind, a, b } = e;
+      const ch = e.s & 15;
+      const place = { id: this.#id, t: Math.round(this.msAt(at)), at, track, ch };
+      if (kind === 9 || kind === 8) {
+        close(a, at, kind === 8 ? b : null);
+        if (kind === 8 || !b) continue;
+        const note = { ...place, n: a, v: b };
+        open.set(a, note);
+        notes.push(note);
+      } else if (kind === 14) {
+        bends.push({ ...place, v: ((b << 7) | a) - 8192 });
+      } else if (kind === 11 && a < 120) {
+        ccs.push({ ...place, c: a, v: b });
+      } else if (kind === 11 && (a === 120 || a === 123)) {
+        // All notes off: each note has its own end from here on.
+        for (const n of [...open.keys()]) close(n, at);
+        continue;
+      } else {
+        this.tracks[track].kept.push(e);
+        continue;
+      }
+      this.#id++;
+    }
+    const end = Math.max(0, ...this.tracks.map((t) => t.end));
+    for (const n of [...open.keys()]) close(n, end);
+    let last = Math.round(this.msAt(end));
+    for (const n of notes) {
+      n.d = Math.max(1, Math.round(this.msAt(n.to)) - n.t);
+      last = Math.max(last, n.t + n.d);
+    }
+    for (const x of bends) last = Math.max(last, x.t);
+    for (const x of ccs) last = Math.max(last, x.t);
+    const length = this.markAt < 0 ? last : Math.round(this.msAt(this.markAt));
+    this.start = this.#sorted({ notes, bends, ccs, length });
+  }
+
+  msAt(tick) {
+    if (this.#smpte) return tick * this.#smpte;
+    const m = this.#tempos.findLast((x) => x.at <= tick);
+    return m.ms + ((tick - m.at) * (m.us / 1000)) / this.division;
+  }
+  tickAt(ms) {
+    if (this.#smpte) return Math.round(ms / this.#smpte);
+    const m = this.#tempos.findLast((x) => x.ms <= ms) ?? this.#tempos[0];
+    return m.at + Math.round(((ms - m.ms) * this.division) / (m.us / 1000));
+  }
+  // Beats, for the grid: along the tempo map.
+  beatAt(ms) {
+    if (this.#smpte) return (ms * this.bpm) / 60000;
+    const m = this.#tempos.findLast((x) => x.ms <= ms) ?? this.#tempos[0];
+    return m.at / this.division + (ms - m.ms) / (m.us / 1000);
+  }
+  msOfBeat(beat) {
+    return this.#smpte ? (beat * 60000) / this.bpm : this.msAt(beat * this.division);
+  }
+
+  #sorted({ notes, bends, ccs, length }) {
+    const byMs = (a, b) => a.t - b.t;
+    return { notes: notes.sort((a, b) => a.t - b.t || a.n - b.n), bends: bends.sort(byMs), ccs: ccs.sort(byMs), length };
+  }
+
+  // `state` after an edit, /recorder/edit's: what doesn't change is shared
+  // with it, so earlier ones cost little to keep.
+  edited(state, edit) {
+    const gone = new Set(edit.remove ?? []);
+    const set = new Map((edit.set ?? []).map((x) => [x.id, x]));
+    const note = (x, moved, sized) => {
+      if (moved) x.at = this.tickAt(x.t);
+      if (moved || sized) x.to = Math.max(x.at + 1, this.tickAt(x.t + x.d));
+      x.t = Math.round(this.msAt(x.at));
+      x.d = Math.max(1, Math.round(this.msAt(x.to)) - x.t);
+      return x;
+    };
+    const point = (x, moved) => {
+      if (moved) x.at = this.tickAt(x.t);
+      x.t = Math.round(this.msAt(x.at));
+      return x;
+    };
+    const each = (list, put) => {
+      const out = [];
+      for (const x of list) {
+        if (gone.has(x.id)) continue;
+        const s = set.get(x.id);
+        out.push(s ? put({ ...x, ...s }, 't' in s, 'd' in s) : x);
+      }
+      return out;
+    };
+    const next = { notes: each(state.notes, note), bends: each(state.bends, point), ccs: each(state.ccs, point), length: state.length };
+    // A new one goes with its like: on their track and channel.
+    const place = (like) => {
+      const x = like ?? state.notes[0] ?? state.ccs[0] ?? state.bends[0];
+      return { id: this.#id++, track: x?.track ?? this.tracks.length - 1, ch: x?.ch ?? 0 };
+    };
+    for (const a of edit.add ?? []) next.notes.push(note({ v: 100, off: null, ...a, ...place(state.notes.find((x) => x.n === a.n)) }, true));
+    for (const a of edit.addBends ?? []) next.bends.push(point({ ...a, ...place(state.bends[0]) }, true));
+    for (const a of edit.addCcs ?? []) next.ccs.push(point({ ...a, ...place(state.ccs.find((x) => x.c === a.c)) }, true));
+    return this.#sorted(next);
+  }
+
+  // The file's bytes with `state` in it. The end marker only where the
+  // length isn't what the tracks give.
+  bytes(state) {
+    if (this.markAt < 0) {
+      const plain = this.#written(state, false);
+      if (new MidiFile(plain).start.length === state.length) return plain;
+    }
+    return this.#written(state, true);
+  }
+
+  #written(state, marked) {
+    const tracks = this.tracks.map((t) => t.kept.map((e) => ({ at: e.at, o: 0, s: e.s, d: e.d })));
+    if (!tracks.length) tracks.push([]);
+    const order = [...state.notes].sort((a, b) => a.at - b.at || a.track - b.track);
+    // A pitch sounds once: a note ends where the next one of its pitch
+    // starts, before it in the order the tracks are read. One that starts
+    // with the next one ends with its start, and needs no end.
+    const next = new Array(128);
+    for (let i = order.length - 1; i >= 0; i--) {
+      const n = order[i];
+      const after = next[n.n];
+      next[n.n] = n;
+      let to = Math.max(n.to, n.at + 1);
+      if (after && to >= after.at) to = after.track < n.track ? after.at - 1 : after.at;
+      const ends = n.off === null || n.off === undefined ? { s: 0x90 | n.ch, d: [n.n, 0] } : { s: 0x80 | n.ch, d: [n.n, n.off] };
+      if (to > n.at) tracks[n.track].push({ at: to, o: 1, ...ends });
+    }
+    for (const b of state.bends) tracks[b.track].push({ at: b.at, o: 2, s: 0xe0 | b.ch, d: [(b.v + 8192) & 0x7f, (b.v + 8192) >> 7] });
+    for (const c of state.ccs) tracks[c.track].push({ at: c.at, o: 2, s: 0xb0 | c.ch, d: [c.c, c.v] });
+    for (const n of order) tracks[n.track].push({ at: n.at, o: 3, s: 0x90 | n.ch, d: [n.n, n.v] });
+    if (marked) {
+      const at = this.markAt >= 0 && state.length === this.start.length ? this.markAt : this.tickAt(state.length);
+      tracks[0].push({ at, o: 4, s: 0xff, d: [6, END.length, ...[...END].map((c) => c.charCodeAt(0))] });
+    }
+
+    const out = [];
+    const be = (v, n) => {
+      while (n--) out.push((v >>> (8 * n)) & 0xff);
+    };
+    const vlq = (v) => {
+      for (let shift = 21; shift; shift -= 7) if (v >> shift) out.push(((v >> shift) & 0x7f) | 0x80);
+      out.push(v & 0x7f);
+    };
+    be(0x4d546864, 4);
+    be(6, 4);
+    be(this.type, 2);
+    be(tracks.length, 2);
+    be(this.division, 2);
+    tracks.forEach((events, i) => {
+      be(0x4d54726b, 4);
+      const from = out.length;
+      be(0, 4);
+      let at = 0;
+      let running = 0;
+      for (const e of events.sort((a, b) => a.at - b.at || a.o - b.o)) {
+        vlq(e.at - at);
+        at = e.at;
+        if (e.s !== running) out.push(e.s);
+        running = e.s < 0xf0 ? e.s : 0;
+        for (const b of e.d) out.push(b);
+      }
+      vlq(Math.max(0, (this.tracks[i]?.end ?? 0) - at));
+      out.push(0xff, 0x2f, 0);
+      const size = out.length - from - 4;
+      for (let k = 0; k < 4; k++) out[from + k] = (size >>> (24 - 8 * k)) & 0xff;
+    });
+    return Uint8Array.from(out);
+  }
+}
+
+// The files edited here, by node and recording, kept while its element comes
+// and goes: {node, name, base (the bytes the controller has), file, saved, state,
+// undo, theirs (it was replaced there meanwhile)}.
+const docs = new Map();
+const dirty = (doc) => !!doc && doc.state !== doc.saved;
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+globalThis.addEventListener?.('beforeunload', (e) => {
+  if ([...docs.values()].some(dirty)) e.preventDefault();
+});
+
 class Recorder extends HTMLElement {
+  static MidiFile = MidiFile; // for its test
   #value = { notes: [], bends: [], ccs: [], recordings: [] };
+  #live = this.#value; // as the controller has it; #value: with this page's copy in it
+  #doc = null; // the file edited here, of docs
+  #seen = ''; // which file it was read from, or tried
+  #busy = null; // {text, f}: a file on its way
+  #trouble = ''; // why the file couldn't be read
+  #drawn = [0, 0]; // the stretch drawn, px
   #schema = null;
   #disabled = false;
   #selected = new Set(); // note, bend and controller point ids (one id space)
@@ -188,6 +499,7 @@ class Recorder extends HTMLElement {
   #range = [48, 84]; // pitches shown, low and high
   #base = { pos: 0, at: 0 }; // the announced position, and when it came
   #raf = 0;
+  #sizes = null;
   #poll = 0;
   #last = null; // the last press, {x, y, at}: a double click is two
 
@@ -249,7 +561,9 @@ class Recorder extends HTMLElement {
         .head { stroke: var(--ok, #1f9d55); stroke-width: 1.5; pointer-events: none; }
         .marquee { fill: var(--accent, #2f5bd3); fill-opacity: .1; stroke: var(--accent, #2f5bd3); stroke-dasharray: 3 2; pointer-events: none; }
         .hint { color: var(--muted, #5d6675); font-size: .85em; margin-top: 6px; }
-        .empty { color: var(--muted, #5d6675); padding: 16px; }
+        .file { margin: 8px 0 0; color: var(--muted, #5d6675); }
+        .file.dirty .filetext { color: var(--warn, #b7791f); }
+        [hidden] { display: none !important; }
       </style>
       <div class="bar">
         <label>Recording <select class="clip"></select></label>
@@ -283,7 +597,13 @@ class Recorder extends HTMLElement {
         <svg class="keys" width="${KEYS}"></svg>
         <div class="scroll"><svg class="main"></svg></div>
       </div>
-      <div class="empty long" hidden></div>
+      <div class="bar file" hidden>
+        <button class="save" title="Replace the recording's file on the controller">Save</button>
+        <button class="discard">Discard changes</button>
+        <button class="export" title="This page's copy, as a MIDI file on this computer">Download</button>
+        <button class="retry">Try again</button>
+        <span class="filetext" role="status"></span>
+      </div>
       <div class="hint edits">Double-click for a note or a point, drag to move, a note's right edge to resize; Delete removes, arrows move, Shift-click or drag to select. Under the notes, a lane for the bend and for each controller, in its mapping's terms: × hides one, Add lane shows another.</div>`;
     const $ = (s) => this.shadowRoot.querySelector(s);
     this.$ = $;
@@ -324,6 +644,15 @@ class Recorder extends HTMLElement {
     $('.zin').addEventListener('click', () => this.#zoomBy(1.5));
     $('.zout').addEventListener('click', () => this.#zoomBy(1 / 1.5));
     $('.undo').addEventListener('click', () => this.#undoLast());
+    $('.save').addEventListener('click', () => this.#save());
+    $('.discard').addEventListener('click', () => this.#discard());
+    $('.export').addEventListener('click', () => this.#export());
+    $('.retry').addEventListener('click', () => {
+      this.#seen = '';
+      this.#follow();
+    });
+    $('.scroll').addEventListener('scroll', () => this.#scrolled());
+    this.#sizes = new ResizeObserver(() => this.#scrolled());
 
     const main = $('.main');
     main.addEventListener('pointerdown', (e) => this.#down(e));
@@ -346,17 +675,20 @@ class Recorder extends HTMLElement {
     this.#fetchOutputs();
     this.#poll = setInterval(() => this.#fetchOutputs(), 5000);
     this.#tick();
+    this.#sizes.observe(this.$('.scroll'));
+    this.#follow();
   }
 
   disconnectedCallback() {
+    this.#sizes.disconnect();
     clearInterval(this.#poll);
     cancelAnimationFrame(this.#raf);
   }
 
   set value(v) {
     if (!v || typeof v !== 'object') return;
-    const was = this.#value;
-    this.#value = { notes: [], bends: [], ccs: [], recordings: [], ...v };
+    const was = this.#live;
+    this.#live = { notes: [], bends: [], ccs: [], recordings: [], ...v };
     if (v.position !== was.position || v.state !== was.state || v.recording !== was.recording) {
       this.#base = { pos: v.position ?? 0, at: performance.now() };
     }
@@ -364,8 +696,8 @@ class Recorder extends HTMLElement {
       this.#selected.clear();
       this.#undo = [];
     }
-    if (!this.#drag) this.#fit();
-    this.#paint();
+    this.#show();
+    this.#follow();
   }
   get value() {
     return this.#value;
@@ -376,9 +708,175 @@ class Recorder extends HTMLElement {
   set disabled(d) {
     this.#disabled = !!d;
     this.#paint();
+    this.#follow();
   }
   set label(_) {}
   set error(_) {}
+
+  // The file edited here.
+
+  #docOf(name) {
+    return docs.get(`${this.tesser?.node} ${name}`);
+  }
+  #keep(doc) {
+    docs.set(`${doc.node} ${doc.name}`, doc);
+  }
+  #forget(doc) {
+    return docs.delete(`${doc?.node} ${doc?.name}`);
+  }
+
+  // Whether the recording is edited here: too long for the controller, or
+  // changed here and not saved.
+  #here() {
+    return !!this.#live.recording && (this.#live.playOnly || dirty(this.#docOf(this.#live.recording)));
+  }
+
+  // The controller's value, with this page's copy of a long recording in it.
+  #show() {
+    const doc = this.#here() ? this.#docOf(this.#live.recording) : null;
+    this.#doc = doc ?? null;
+    this.#value = doc ? { ...this.#live, ...doc.state, bpm: doc.file.bpm, beats: doc.file.beats } : this.#live;
+    if (!this.#drag) this.#fit();
+    this.#paint();
+  }
+
+  // Reads the current recording's file, when it is edited here and this
+  // page's copy may not be of the one there.
+  async #follow() {
+    if (this.#busy || !this.isConnected || !this.tesser || this.#disabled) return;
+    const { recording: name, version } = this.#live;
+    const seen = `${version} ${name}`;
+    if (!this.#here() || seen === this.#seen) return;
+    this.#seen = seen;
+    this.#trouble = '';
+    if (!this.tesser.node) {
+      this.#trouble = 'too long to edit without a newer interface: update the launcher or the bridge this page comes from.';
+      return this.#paint();
+    }
+    try {
+      const bytes = await this.#fetch(name, 'Reading the recording');
+      const node = this.tesser.node;
+      let doc = this.#docOf(name);
+      if (!doc) {
+        // One renamed takes its copy along.
+        const names = new Set((this.#live.recordings ?? []).map((r) => r.name));
+        doc = [...docs.values()].find((d) => d.node === node && !names.has(d.name) && same(d.base, bytes));
+        if (doc) {
+          this.#forget(doc);
+          doc.name = name;
+          this.#keep(doc);
+        }
+      }
+      if (doc && same(doc.base, bytes)) {
+        doc.theirs = false;
+      } else if (dirty(doc)) {
+        doc.theirs = true;
+      } else {
+        const file = new MidiFile(bytes);
+        this.#keep({ node, name, base: bytes, file, saved: file.start, state: file.start, undo: [], theirs: false });
+        this.#selected.clear();
+      }
+    } catch (e) {
+      this.#trouble = `couldn't be read: ${e?.message ?? e?.error ?? e}`;
+    }
+    this.#show();
+    this.#follow(); // replaced, or another chosen, meanwhile
+  }
+
+  // A transfer, with its progress shown.
+  async #transfer(text, run) {
+    this.#busy = { text, f: 0 };
+    this.#paintFile();
+    try {
+      return await run((f) => {
+        this.#busy = { text, f };
+        this.#paintFile();
+      });
+    } finally {
+      this.#busy = null;
+      this.#paintFile();
+    }
+  }
+
+  async #fetch(name, text) {
+    const file = await this.#transfer(text, (f) => this.tesser.download(`recordings/${name}/content`, f));
+    return new Uint8Array(await file.arrayBuffer());
+  }
+
+  async #save() {
+    const doc = this.#doc;
+    if (!dirty(doc) || this.#busy || this.#disabled) return;
+    const { name, state } = doc;
+    const toast = (text, kind) => this.tesser?.toast?.(text, kind);
+    const bytes = doc.file.bytes(state);
+    if (bytes.length > MAX_FILE) return toast(`${Math.ceil(bytes.length / 1024)} KB: the controller plays files of ${MAX_FILE / 1024} KB at most`, 'warn');
+    if (this.#live.state === 'playing' && !confirm(`Saving stops “${name}”, which is playing. Save now?`)) return;
+    try {
+      const there = await this.#fetch(name, 'Saving');
+      if (!same(there, doc.base) && !confirm(`“${name}” was changed on the controller since this page read it. Replace it with this page's copy?`)) {
+        doc.theirs = true;
+        return this.#paint();
+      }
+      await this.#transfer('Saving', (f) => this.tesser.upload(`recordings/${name}/content`, new File([bytes], `${name}.mid`), f));
+      doc.base = bytes;
+      doc.saved = state;
+      doc.theirs = false;
+      toast(`“${name}” saved`, 'ok');
+    } catch (e) {
+      toast(`“${name}” wasn't saved: ${e?.message ?? e?.error ?? e}. Your changes are still here; Download keeps a copy of them`, 'warn');
+    }
+    this.#show();
+    this.#follow();
+  }
+
+  #discard() {
+    const doc = this.#doc;
+    if (!doc || this.#busy || !confirm(`Discard the changes made to “${doc.name}” on this page?`)) return;
+    this.#forget(doc);
+    this.#selected.clear();
+    if (!doc.theirs) this.#keep({ ...doc, state: doc.saved, undo: [] });
+    else this.#seen = '';
+    this.#show();
+    this.#follow();
+  }
+
+  #export() {
+    if (!this.#doc) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([this.#doc.file.bytes(this.#doc.state)], { type: 'audio/midi' }));
+    a.download = `${this.#doc.name}.mid`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  #setState(state) {
+    this.#doc.undo.push(this.#doc.state);
+    if (this.#doc.undo.length > 100) this.#doc.undo.shift();
+    this.#doc.state = state;
+    this.#show();
+  }
+
+  #paintFile() {
+    const $ = this.$;
+    const here = this.#here();
+    $('.file').hidden = !here;
+    if (!here) return;
+    const changed = dirty(this.#doc);
+    const busy = this.#busy;
+    $('.file').classList.toggle('dirty', changed);
+    for (const s of ['.save', '.discard']) $(s).disabled = !changed || !!busy || this.#disabled;
+    $('.export').disabled = !this.#doc;
+    $('.retry').hidden = !this.#trouble || !!busy;
+    const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+    let text = '';
+    if (busy) text = `${busy.text}… ${Math.round(busy.f * 100)} %`;
+    else if (this.#trouble) text = `${this.#live.contents}: ${this.#trouble}`;
+    else if (!this.#doc) text = this.#live.contents ?? '';
+    else if (this.#doc.theirs) text = 'Changed on the controller since this page read it: Save replaces that with your changes, Discard shows it.';
+    else if (changed) text = 'Not saved: the controller plays the recording as it was.';
+    else text = `${count(this.#value.notes.length, 'note')}. A long recording: changes are made on this page, then saved.`;
+    $('.filetext').textContent = text;
+  }
 
   // The controller.
 
@@ -641,13 +1139,16 @@ class Recorder extends HTMLElement {
 
   #remove() {
     const name = this.#value.recording;
-    if (name && confirm(`Delete “${name}”?`)) this.#call(`recordings/${name}/delete`).catch(() => {});
+    if (!name || !confirm(`Delete “${name}”?`)) return;
+    this.#call(`recordings/${name}/delete`).then(() => this.#forget(this.#docOf(name)) && this.#show(), () => {});
   }
 
   // Edits: applied here at once, then sent in pieces under the request limit
   // (ids are stable, so the pieces needn't arrive together).
   async #edit(edit, snapshot = true) {
-    if (!this.tesser || this.#disabled || this.#value.playOnly) return;
+    if (!this.tesser || this.#disabled) return;
+    if (this.#doc) return this.#setState(this.#doc.file.edited(this.#doc.state, edit));
+    if (this.#value.playOnly) return;
     if (snapshot) this.#remember();
     this.#applyLocally(edit);
     this.#paint();
@@ -667,6 +1168,11 @@ class Recorder extends HTMLElement {
   }
 
   #undoLast() {
+    if (this.#doc) {
+      if (!this.#doc.undo.length) return;
+      this.#doc.state = this.#doc.undo.pop();
+      return this.#show();
+    }
     const last = this.#undo.pop();
     if (!last) return;
     // Everything replaced by what was: new ids, so the selection goes.
@@ -726,6 +1232,12 @@ class Recorder extends HTMLElement {
   #quantize() {
     if (!this.#grid) return;
     const ids = this.#selectedNotes().map((n) => n.id);
+    if (this.#doc) {
+      const notes = ids.length ? this.#selectedNotes() : this.#value.notes;
+      const set = notes.map((n) => ({ id: n.id, t: this.#snap(n.t) })).filter((x, i) => x.t !== notes[i].t);
+      if (set.length) this.#edit({ set });
+      return;
+    }
     this.#remember();
     this.#call('quantize', ids.length ? { grid: this.#grid, ids } : { grid: this.#grid }).catch(() => {});
   }
@@ -745,9 +1257,16 @@ class Recorder extends HTMLElement {
   get #stepMs() {
     return this.#grid ? this.#grid * this.#beatMs : 0;
   }
-  #snap(ms, free) {
-    const s = this.#stepMs;
-    return !s || free ? Math.max(0, Math.round(ms)) : Math.max(0, Math.round(Math.round(ms / s) * s));
+  // Beats: along a file's tempo map, or at the recording's one tempo.
+  #beatAt(ms) {
+    return this.#doc ? this.#doc.file.beatAt(ms) : ms / this.#beatMs;
+  }
+  #msOfBeat(beat) {
+    return this.#doc ? this.#doc.file.msOfBeat(beat) : beat * this.#beatMs;
+  }
+  #snap(ms, free, round = Math.round) {
+    if (!this.#grid || free) return Math.max(0, Math.round(ms));
+    return Math.max(0, Math.round(this.#msOfBeat(round(this.#beatAt(ms) / this.#grid) * this.#grid)));
   }
   get #notesH() {
     return (this.#range[1] - this.#range[0] + 1) * ROW;
@@ -782,9 +1301,9 @@ class Recorder extends HTMLElement {
 
   // The pitches shown: those used, and at least two octaves.
   #fit() {
-    const ns = this.#value.notes.map((n) => n.n);
-    let lo = ns.length ? Math.min(...ns) - 4 : 48;
-    let hi = ns.length ? Math.max(...ns) + 4 : 72;
+    const ns = this.#value.notes;
+    let lo = ns.length ? ns.reduce((m, n) => Math.min(m, n.n), 127) - 4 : 48;
+    let hi = ns.length ? ns.reduce((m, n) => Math.max(m, n.n), 0) + 4 : 72;
     while (hi - lo < 24) {
       lo--;
       hi++;
@@ -801,6 +1320,14 @@ class Recorder extends HTMLElement {
     zoomChoice.set(String(this.#zoom));
     this.#paint();
     scroll.scrollLeft = ms * this.#zoom - at;
+    this.#scrolled();
+  }
+
+  // Only what is on screen is drawn, and half a screen on each side.
+  #scrolled() {
+    const { scrollLeft: x, clientWidth: w } = this.$('.scroll');
+    const [from, to] = this.#drawn;
+    if ((x < from && from > 0) || x + w > to) this.#draw();
   }
 
   // Notes and points as drawn: with a drag's preview.
@@ -848,7 +1375,7 @@ class Recorder extends HTMLElement {
   // Pointer gestures.
 
   #down(e) {
-    if (this.#disabled || this.#value.playOnly || e.button !== 0) return;
+    if (this.#disabled || (this.#value.playOnly && !this.#doc) || e.button !== 0) return;
     e.preventDefault(); // no text selected by a drag
     this.$('.roll').focus({ preventScroll: true });
     const { x, y } = this.#point(e);
@@ -908,10 +1435,9 @@ class Recorder extends HTMLElement {
       d.to = clamp(this.#snap(d.length + dms, free), 1, 14400000);
     } else if (d.kind === 'move') {
       const t = this.#snap(d.anchor.t + dms, free);
-      const minT = Math.min(...d.items.map((n) => n.t));
-      const dt = Math.max(t - d.anchor.t, -minT);
-      const notes = d.items.map((n) => n.n);
-      const dn = clamp(Math.round((d.y - y) / ROW), -Math.min(...notes), 127 - Math.max(...notes));
+      const least = (k) => d.items.reduce((m, n) => Math.min(m, n[k]), Infinity);
+      const dt = Math.max(t - d.anchor.t, -least('t'));
+      const dn = clamp(Math.round((d.y - y) / ROW), -least('n'), 127 - d.items.reduce((m, n) => Math.max(m, n.n), 0));
       this.#preview = new Map(d.items.map((n) => [n.id, { t: n.t + dt, n: n.n + dn }]));
     } else if (d.kind === 'resize') {
       const end = this.#snap(d.anchor.t + d.anchor.d + dms, free);
@@ -956,14 +1482,17 @@ class Recorder extends HTMLElement {
     const preview = this.#preview;
     this.#preview = null;
     if (d.kind === 'length') {
-      if (d.to && d.to !== d.length) {
+      if (this.#doc) {
+        if (d.to && d.to !== d.length) this.#setState({ ...this.#doc.state, length: d.to });
+      } else if (d.to && d.to !== d.length) {
         this.#value = { ...this.#value, length: d.to };
         this.#set('length', d.to);
       }
     } else if (preview && d.moved) {
       const set = [];
+      const all = new Map([...this.#value.notes, ...this.#value.bends, ...this.#value.ccs].map((x) => [x.id, x]));
       for (const [id, p] of preview) {
-        const was = [...this.#value.notes, ...this.#value.bends, ...this.#value.ccs].find((x) => x.id === id);
+        const was = all.get(id);
         const changed = Object.fromEntries(Object.entries(p).filter(([k, v]) => was?.[k] !== v));
         if (Object.keys(changed).length) set.push({ id, ...changed });
       }
@@ -991,7 +1520,7 @@ class Recorder extends HTMLElement {
       return;
     }
     const s = this.#stepMs;
-    const t = s && !e.altKey ? Math.floor(x / this.#zoom / s) * s : x / this.#zoom;
+    const t = this.#snap(x / this.#zoom, e.altKey, (k) => Math.floor(k + 1e-6));
     const l = this.#laneAtY(y);
     if (l) {
       const v = this.#laneAt(l, y);
@@ -1028,7 +1557,7 @@ class Recorder extends HTMLElement {
       const step = Math.round(this.#stepMs || 10);
       let dt = 0;
       let dn = 0;
-      if (e.key === 'ArrowLeft') dt = -Math.min(step, ...notes.map((n) => n.t));
+      if (e.key === 'ArrowLeft') dt = -notes.reduce((m, n) => Math.min(m, n.t), step);
       if (e.key === 'ArrowRight') dt = step;
       if (e.key === 'ArrowUp') dn = e.shiftKey ? 12 : 1;
       if (e.key === 'ArrowDown') dn = e.shiftKey ? -12 : -1;
@@ -1052,7 +1581,7 @@ class Recorder extends HTMLElement {
   }
 
   #position() {
-    const v = this.#value;
+    const v = this.#doc ? this.#live : this.#value; // what plays is the saved one
     if (v.state !== 'playing' && v.state !== 'recording') return v.state === 'armed' ? 0 : this.#base.pos;
     let pos = this.#base.pos + (performance.now() - this.#base.at);
     const takes = v.state === 'recording' && !v.overdub;
@@ -1079,17 +1608,17 @@ class Recorder extends HTMLElement {
     const has = !!v.recording;
     for (const s of ['.clip', '.new', '.rec', '.stop', '.loop', '.overdub', '.all']) $(s).disabled = off;
     for (const s of ['.rename', '.delete', '.play']) $(s).disabled = off || !has || recording;
-    // Too long for the controller's memory: it plays from its file, and its
-    // notes aren't here to show.
-    const long = !!v.playOnly;
-    for (const s of ['.bpm', '.beats', '.vel', '.quantize', '.undo']) $(s).disabled = off || !has || recording || long;
-    $('.long').hidden = !long;
-    $('.hint.edits').hidden = long;
-    if (long) {
-      $('.long').textContent = `${v.contents}: too long to show or change here. It plays from its file; change it on a computer and upload it again.`;
+    // A long recording is edited here once its file is read; its tempo map
+    // and metre stay the file's.
+    const long = !!v.playOnly && !this.#doc;
+    for (const s of ['.vel', '.quantize', '.undo']) $(s).disabled = off || !has || recording || long;
+    for (const s of ['.bpm', '.beats']) {
+      $(s).disabled = off || !has || recording || long || !!this.#doc;
+      $(s).title = this.#doc ? "The file's own, which keeps its tempo changes: change it in the program it comes from" : '';
     }
     $('.quantize').disabled ||= !this.#grid;
-    $('.undo').disabled ||= !this.#undo.length;
+    $('.undo').disabled ||= !(this.#doc?.undo ?? this.#undo).length;
+    this.#paintFile();
     const rec = $('.rec');
     rec.classList.toggle('on', recording);
     rec.classList.toggle('armed', v.state === 'armed');
@@ -1139,9 +1668,14 @@ class Recorder extends HTMLElement {
     const notes = this.#notes();
     const z = this.#zoom;
     const length = this.#drag?.kind === 'length' && this.#drag.to ? this.#drag.to : v.length ?? 0;
-    const end = Math.max(length, ...notes.map((n) => n.t + n.d), ...v.bends.map((b) => b.t), ...v.ccs.map((p) => p.t), this.#position());
-    const view = (this.$('.scroll').clientWidth || 600) / z;
+    const last = notes.reduce((m, n) => Math.max(m, n.t + n.d), Math.max(length, this.#position()));
+    const end = Math.max(last, v.bends.at(-1)?.t ?? 0, v.ccs.at(-1)?.t ?? 0);
+    const scroll = this.$('.scroll');
+    const screen = scroll.clientWidth || 600;
+    const view = screen / z;
     const width = Math.ceil(Math.max(end + 2 * this.#beatMs, view) * z);
+    const [x0, x1] = (this.#drawn = [scroll.scrollLeft - screen / 2, scroll.scrollLeft + 1.5 * screen]);
+    const seen = (from, to) => to * z >= x0 && from * z <= x1; // ms
     const height = this.#height;
     const [lo, hi] = this.#range;
     const out = [];
@@ -1157,7 +1691,8 @@ class Recorder extends HTMLElement {
     const beatPx = beat * z;
     const barEvery = Math.max(1, Math.ceil(28 / (beatPx * beats))); // labels at least 28 px apart
     const sub = this.#stepMs * z >= 6 ? this.#stepMs : 0;
-    for (let i = 0, t = 0; t <= width / z; i++, t = i * beat) {
+    const until = Math.min(width, x1) / z;
+    for (let i = Math.max(0, Math.floor(this.#beatAt(Math.max(0, x0 / z)) + 1e-6)), t; (t = this.#msOfBeat(i)) <= until; i++) {
       const x = t * z;
       const bar = i % beats === 0;
       if (bar || beatPx >= 5) {
@@ -1165,8 +1700,9 @@ class Recorder extends HTMLElement {
       }
       if (bar && (i / beats) % barEvery === 0) out.push(`<text x="${x + 3}" y="13">${i / beats + 1}</text>`);
       if (sub && sub < beat) {
-        for (let s = t + sub; s < t + beat - 1; s += sub) {
-          out.push(`<line class="sub" x1="${s * z}" y1="${RULER}" x2="${s * z}" y2="${RULER + this.#notesH}"/>`);
+        for (let k = 1; k * this.#grid < 1 - 1e-6; k++) {
+          const s = this.#msOfBeat(i + k * this.#grid) * z;
+          out.push(`<line class="sub" x1="${s}" y1="${RULER}" x2="${s}" y2="${RULER + this.#notesH}"/>`);
         }
       }
     }
@@ -1185,6 +1721,7 @@ class Recorder extends HTMLElement {
 
     // Notes.
     for (const n of notes) {
+      if (!seen(n.t, n.t + n.d)) continue;
       const o = this.#outputs[n.n] ?? 0;
       const fill = o ? COLORS[((o >= 10 ? o % 10 : o) - 1) % COLORS.length] : '#9aa1ab';  // 10 × slot + output: its output's
       const cls = `note${this.#selected.has(n.id) ? ' sel' : ''}${n.t >= length && length ? ' out' : ''}`;
@@ -1266,9 +1803,13 @@ class Recorder extends HTMLElement {
       }
       if (from !== null) out.push(`<rect class="on" x="${from * z}" y="${l.top + 2}" width="${Math.max(0, width - from * z)}" height="${l.h - 4}"/>`);
     }
-    let d = `M0 ${this.#laneY(l, start)}`;
-    for (const b of points) d += ` H${b.t * z} V${this.#laneY(l, b.v)}`;
-    d += ` H${width}`;
+    // From the value held where the drawing starts, to its end.
+    const [x0, x1] = [Math.max(0, this.#drawn[0]), Math.min(width, this.#drawn[1])];
+    const before = points.findLast((b) => b.t * z < x0);
+    const seen = points.filter((b) => b.t * z >= x0 && b.t * z <= x1);
+    let d = `M${x0} ${this.#laneY(l, before?.v ?? start)}`;
+    for (const b of seen) d += ` H${b.t * z} V${this.#laneY(l, b.v)}`;
+    d += ` H${x1}`;
     out.push(`<path class="bendline" d="${d}"/>`);
     out.push(...this.#drawTravel(l, points, length));
     // A loop's next pass starts at the first value: where the last differs,
@@ -1284,7 +1825,7 @@ class Recorder extends HTMLElement {
         );
       }
     }
-    for (const b of points) {
+    for (const b of seen) {
       const raw = bend ? '' : l.kind === 'raw' ? '' : ` (${b.v})`;
       out.push(
         `<circle class="point${this.#selected.has(b.id) ? ' sel' : ''}" data-id="${b.id}" data-kind="b" cx="${b.t * z}" cy="${this.#laneY(l, b.v)}" r="4"><title>${time(b.t)} · ${this.#text(l, b.v)}${raw}</title></circle>`,

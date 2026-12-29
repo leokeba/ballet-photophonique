@@ -185,6 +185,9 @@ public:
     bool playOnly() const { return file_ != nullptr; }
     // What it holds, in words.
     std::string contents() const;
+    // Another number for each file a play-only recording is opened from, 0
+    // without one: whether a page's copy of it is still the one here.
+    uint32_t version() const { return playOnly() ? version_ : 0; }
     // What replay plays, brought up to date: only while stopped, and of a
     // recording in memory.
     const std::vector<ReplayEvent>& events() {
@@ -223,6 +226,7 @@ public:
         tesser::Node* entries = nullptr;
         tesser::Node* playOnly = nullptr;
         tesser::Node* contents = nullptr;
+        tesser::Node* version = nullptr;
         tesser::EventNode* full = nullptr;
     };
     Nodes nodes;
@@ -296,6 +300,7 @@ private:
     bool replaying_ = false;  // events played: playing, or overdubbing
     uint64_t startUs_ = 0;    // the current pass's start
     uint32_t position_ = 0;
+    uint32_t version_ = 0;
     int cue_ = 0;
     bool lead_ = false;  // replay waits for its start (ReplaySync::starts())
     ReplaySync* sync_ = nullptr;

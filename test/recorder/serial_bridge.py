@@ -6,7 +6,7 @@
 #
 #   uv run --with pyserial python test/recorder/serial_bridge.py 8131 /dev/cu.wchusbserial10 . ../TesserUI/web/dist
 #   node test/recorder/e2e_recorder.mjs http://127.0.0.1:8131 'http://127.0.0.1:8131/?api=/api&ws=' shot.png
-import http.server, json, os, sys, threading, time, urllib.parse, serial
+import base64, http.server, json, os, sys, threading, time, urllib.parse, serial
 
 port, dev, repo, dist = int(sys.argv[1]), sys.argv[2], sys.argv[3], os.path.abspath(sys.argv[4])
 files = {"/": (f"{repo}/pages/index.html", "text/html"), "/index.html": (f"{repo}/pages/index.html", "text/html"),
@@ -17,6 +17,7 @@ for el in ("midi", "recorder", "controllers"):
 s = serial.serial_for_url(dev, do_not_open=True); s.baudrate = 115200; s.timeout = 0.05
 s.dtr = s.rts = False; s.open(); time.sleep(0.3); s.reset_input_buffer()
 lock = threading.Lock()
+moving = threading.Lock()  # a line moves one file at a time
 ids = [0]
 CODES = {"ok": 200, "not_found": 404, "invalid_value": 400, "bad_request": 400, "read_only": 403,
          "not_allowed": 405, "unauthorized": 401, "forbidden": 403, "busy": 409, "too_large": 413}
@@ -64,8 +65,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         r = envelope(e)
         self._send(CODES.get(r.get("status"), 500), "application/json", json.dumps(r.get("body")).encode())
 
+    # A file node's bytes (a recording's .mid), in envelopes.
+    def _file(self, body=None):
+        u = urllib.parse.urlsplit(self.path)
+        e = {"path": urllib.parse.unquote(u.path[4:])}
+        if body is not None:
+            name = urllib.parse.parse_qs(u.query).get("filename", [""])[0]
+            r = envelope({"op": "upload", **e, "size": len(body), "filename": name})
+            at, chunk = 0, (r.get("body") or {}).get("chunk", 0) if r.get("status") == "ok" else 0
+            while chunk and at < len(body) and r.get("status") == "ok":
+                part = body[at:at + chunk]
+                r = envelope({"op": "upload", **e, "offset": at, "data": base64.b64encode(part).decode()})
+                at += len(part)
+            return self._send(CODES.get(r.get("status"), 500), "application/json", json.dumps(r.get("body")).encode())
+        data = b""
+        while True:
+            r = envelope({"op": "download", **e, "offset": len(data)})
+            if r.get("status") != "ok":
+                return self._send(CODES.get(r.get("status"), 500), "application/json", json.dumps(r.get("body")).encode())
+            data += base64.b64decode(r["body"]["data"])
+            if r["body"]["end"]:
+                return self._send(200, "audio/midi", data)
+
+    def _is_file(self):
+        path = self.path.split("?")[0]
+        return path.startswith("/api/") and path.endswith(("/content", "/upload"))
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if self._is_file():
+            with moving:
+                return self._file()
         if path in files:
             name, ctype = files[path]
             return self._send(200, ctype, open(name, "rb").read())
@@ -80,6 +110,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(404, "text/plain", b"not found")
 
     def do_PUT(self):
+        if self._is_file():
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            with moving:
+                return self._file(body)
         self._api("set")
 
     do_POST = do_PATCH = do_PUT

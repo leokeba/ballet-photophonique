@@ -70,6 +70,8 @@ check((await rec.evaluate((e) => e.value.recording)) === 'E2E', 'the element sho
 
 const main = rec.locator('svg.main');
 const box = async () => main.boundingBox();
+// Below the cards of a controller with mappings, the roll may be off screen.
+await main.evaluate((e) => e.scrollIntoView({ block: 'center', inline: 'nearest' }));
 // The roll's geometry, read from what it draws: a row is 9 px; a C's label
 // in the pitch column gives that row's place.
 const rowOf = async (n) => {

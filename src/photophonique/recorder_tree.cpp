@@ -141,9 +141,12 @@ void describe(Object& o, Recorder& r) {
                          .range(1, 16)
                          .label("Beats per bar");
     r.nodes.playOnly = &o.value("playOnly", [&r] { return r.playOnly(); })
-                            .doc("Too long for the controller's memory: it plays from its file, and is edited on a "
-                                 "computer. Its notes, bends and ccs aren't listed");
+                            .doc("Too long for the controller's memory: it plays from its file, and is edited by "
+                                 "replacing it (the page does). Its notes, bends and ccs aren't listed");
     r.nodes.contents = &o.value("contents", [&r] { return r.contents(); }).doc("What the recording holds");
+    r.nodes.version = &o.value("version", [&r] { return r.version(); })
+                           .doc("Of a play-only recording's file: another number once it is replaced, 0 for none")
+                           .ui("hidden");
     r.nodes.notes = &o.list("notes", r.clip_.notes,
                             [](Object& e, Note& n) {
                                 e.value("id", n.id);

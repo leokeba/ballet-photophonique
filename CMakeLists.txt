@@ -82,6 +82,12 @@ target_link_libraries(photophonique_tests PRIVATE photophonique_core tesserkit_f
 set_target_properties(photophonique_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(photophonique_tests PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 add_test(NAME photophonique_tests COMMAND photophonique_tests)
+# x-recorder reads MIDI files as the controller does (needs Node 18 or later).
+find_program(NODE_EXECUTABLE node)
+if(NODE_EXECUTABLE)
+    add_test(NAME recorder_files COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/recorder/smf_test.mjs
+             $<TARGET_FILE:photophonique_host>)
+endif()
 
 # A controller on this computer for the elements' browser tests (test/host/).
 # Its views are the firmware's (firmware/main/views.h), with TesserUI's.
